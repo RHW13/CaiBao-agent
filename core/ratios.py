@@ -142,6 +142,11 @@ def build_data(statements: dict, extra: dict = None, approx: set = None) -> dict
             key = r["科目"]
             cur = r[col_cur]
             prev = r[col_prev]
+            if key in data and data.get(key) is not None and not _is_none(cur):
+                # 同名科目重复：保留首个非空值，并记录冲突数量供质量校验
+                conflicts = data.setdefault("_conflicts", {})
+                conflicts[key] = conflicts.get(key, 1) + 1
+                continue
             if key not in data or (data.get(key) is None and not _is_none(cur)):
                 data[key] = None if _is_none(cur) else float(cur)
                 data[key + "_上期"] = None if _is_none(prev) else float(prev)
@@ -160,8 +165,25 @@ def build_data(statements: dict, extra: dict = None, approx: set = None) -> dict
             if v is not None:
                 data[k] = float(v)
     _apply_blank_accounts(statements, data)
+    _resolve_revenue(data)
     _normalize_signs(data)
     return data
+
+
+def _resolve_revenue(data: dict) -> None:
+    """处理「营业总收入」与「营业收入」并存的口径差异。
+
+    报表同时列示时指标一律用「营业收入」；只列示「营业总收入」时才回退，
+    并在 data["_notes"] 中标注来源，供指标备注与问答展示。
+    """
+    revenue = data.get("营业收入")
+    total = data.get("营业总收入")
+    if revenue is None and total is not None:
+        for suffix in ("", "_上期", "_平均"):
+            data["营业收入" + suffix] = data.get("营业总收入" + suffix)
+        data["_notes"] = {"营业收入": "取自营业总收入"}
+    elif revenue is not None and total is not None:
+        data["_notes"] = {"营业总收入": "报表同时列示营业总收入，指标采用营业收入"}
 
 
 _NEG_COST_KEYS = ("营业成本",)
@@ -264,6 +286,9 @@ def compute_ratios(statements: dict, caliber="标准", extra: dict = None) -> pd
                            if v in approx]
             if used_approx:
                 note = "单期近似：" + "、".join(used_approx)
+        revenue_note = (data.get("_notes") or {}).get("营业收入")
+        if revenue_note and not note and "营业收入" in (formula or ""):
+            note = revenue_note
         if value is not None:
             value = value * scale
 

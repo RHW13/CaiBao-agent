@@ -78,6 +78,8 @@ _FIN_LEXICON = (
 
 _COMPARE_HINTS = ("对比", "相比", "比较", "同行", "排名", "最高", "最低", "哪家")
 _FOLLOWUP_HINTS = ("那", "呢", "它", "其", "这个", "该", "上述", "那么", "相比")
+# 越低越优的指标：排名时升序，避免「资产负债率低的公司排后面」
+_LOWER_IS_BETTER = {"资产负债率", "产权比率", "权益乘数", "长期资本负债率", "营业周期"}
 
 _SYS_PROMPT = (
     "你是财报问答助手。只能依据下面提供的原文片段回答，不得使用片段外的知识。\n"
@@ -171,7 +173,8 @@ def _match_ratio(q: str):
 
 def _account_terms(data: dict):
     terms = list(_ACCOUNT_ALIASES.items())
-    terms += [(k, k) for k in data if not k.endswith(("_上期", "_平均"))]
+    terms += [(k, k) for k in data
+              if not k.startswith("_") and not k.endswith(("_上期", "_平均"))]
     return sorted(terms, key=lambda item: -len(item[0]))
 
 
@@ -249,6 +252,21 @@ def _answer_ratio(name: str, pdf_data: dict, index, question: str,
     return {"route": "ratio", "answer": answer, "citations": citations,
             "value": value, "unit": record["单位"],
             "confidence": 1.0, "basis": "确定性计算"}
+
+
+def _answer_multi(ratios: list, pdf_data, index, question, caliber) -> dict:
+    """一次返回多个明确指标（如「毛利率和净利率分别是多少」）。"""
+    answers, citations, seen = [], [], set()
+    for name in ratios:
+        result = _answer_ratio(name, pdf_data, index, question, caliber)
+        answers.append(result["answer"])
+        for citation in result["citations"]:
+            if citation["page"] in seen:
+                continue
+            seen.add(citation["page"])
+            citations.append(citation)
+    return {"route": "ratio", "answer": "\n\n".join(answers), "citations": citations[:6],
+            "confidence": 1.0, "basis": "确定性计算（多指标）"}
 
 
 def _answer_account(name: str, question: str, data: dict, index,
@@ -376,39 +394,52 @@ def _retrieve(question: str, pdf_data: dict, limit: int = 4) -> list:
 # ---------------- 答案校验 ----------------
 
 
-_AMOUNT_RE = re.compile(r"(\d[\d,]*(?:\.\d+)?)\s*(亿元|亿|万元|万|%|元)?")
+_AMOUNT_RE = re.compile(
+    r"(-?\d[\d,]*(?:\.\d+)?)\s*(亿元|亿|万元|万|元/股|%|元)?")
 
 
-def _num_values(text: str) -> set:
-    """抽取数值并归一化到元（亿/万乘算），百分比按原值比较。"""
-    values = set()
+def _num_tokens(text: str) -> set:
+    """抽取 (单位类型, 归一数值)：金额统一到元，百分比与每股数单独成类。"""
+    tokens = set()
     for raw, unit in _AMOUNT_RE.findall(text or ""):
         try:
             val = float(raw.replace(",", ""))
         except ValueError:
             continue
         if unit in ("亿", "亿元"):
-            val *= 1e8
+            kind, val = "amount", val * 1e8
         elif unit in ("万", "万元"):
-            val *= 1e4
-        values.add(round(val, 4))
-    return values
+            kind, val = "amount", val * 1e4
+        elif unit == "%":
+            kind = "pct"
+        elif unit == "元/股":
+            kind = "share"
+        elif unit == "元":
+            kind = "amount"
+        else:
+            kind = "num"
+        tokens.add((kind, round(val, 6)))
+    return tokens
+
+
+def _supported(token, allowed: set) -> bool:
+    kind, val = token
+    for other_kind, other in allowed:
+        if abs(val - other) > max(1e-6, abs(other) * 0.01):
+            continue
+        if kind == "num" or other_kind == "num" or kind == other_kind:
+            return True
+    return False
 
 
 def _numbers_supported(answer: str, snippets: list) -> bool:
-    """数字回查：答案中的数值必须能在引用原文中找到（允许 1% 单位换算误差）。"""
+    """数字回查：答案数值须能被引用原文支持；百分比、元、每股分别比较，负号参与校验。"""
     body = re.sub(r"第\s*\d+\s*页", " ", answer or "")
-    asked = _num_values(body)
+    asked = _num_tokens(body)
     if not asked:
         return True
-    allowed = _num_values(" ".join(snippets))
-    for val in asked:
-        if val in allowed:
-            continue
-        if any(abs(val - a) <= max(1e-6, abs(a) * 0.01) for a in allowed):
-            continue
-        return False
-    return True
+    allowed = _num_tokens(" ".join(snippets))
+    return all(_supported(token, allowed) for token in asked)
 
 
 def validate_answer(answer: str, citations: list) -> str:
@@ -581,14 +612,17 @@ def _answer_compare(question: str, pdf_data: dict, peers: list, index, caliber) 
     company = (pdf_data.get("meta") or {}).get("company") or "本司"
     rows = [(p.get("company") or "同行", pick(p.get("pdf_data") or {})) for p in peers[:4]]
     rows.append((company, pick(pdf_data)))
-    valid = sorted([(n, v) for n, v in rows if v is not None], key=lambda t: -t[1])
+    lower_better = label in _LOWER_IS_BETTER
+    valid = sorted([(n, v) for n, v in rows if v is not None],
+                   key=lambda t: t[1] if lower_better else -t[1])
     if not valid:
         return _clarify(f"未能从各家报表中取到「{label}」的可用数值。")
 
     def fmt(val):
         return _fmt_value(val, unit) if ratio else f"{val / 1e8:.2f} 亿元"
 
-    answer = f"{label}对比（本期）：" + "｜".join(f"{n} {fmt(v)}" for n, v in valid)
+    arrow = "越低越优" if lower_better else "越高越优"
+    answer = f"{label}对比（本期，{arrow}）：" + "｜".join(f"{n} {fmt(v)}" for n, v in valid)
     rank = next((i for i, (n, _) in enumerate(valid, 1) if n == company), None)
     if rank:
         answer += f"；本司排名 {rank}/{len(valid)}"
@@ -615,8 +649,15 @@ def _answer_compare(question: str, pdf_data: dict, peers: list, index, caliber) 
             continue
         try:
             peer_index = build_index(peer["pdf_data"])
-            entries = (peer_index.find(account) if account
-                       else [])
+            entries = peer_index.find(account) if account else []
+            if not entries and ratio:
+                for item in indicator_evidence(peer_index, ratio, use_llm=False):
+                    if not item.get("found"):
+                        continue
+                    for page in item.get("pages", [])[:1]:
+                        entries = [{"page": page, "text": f"{item['科目']}：{item['text']}"}]
+                    if entries:
+                        break
             if entries:
                 citations.append({"page": entries[0]["page"],
                                   "snippet": f"{name}：{entries[0]['text']}",
@@ -665,7 +706,12 @@ def _refuse_offtopic() -> dict:
 
 
 def _followup_entity(question: str, history, data: dict):
-    """省略句继承：如“那去年呢”沿用上一轮指标。仅含指代词时触发。"""
+    """省略句继承：如“那去年呢”沿用上一轮指标。仅含指代词时触发。
+
+    当前问题已明确指标时优先显式指标，不再继承历史（“ROE→那毛利率呢”应答毛利率）。
+    """
+    if _match_ratio_all(question) or _match_account(question, data):
+        return None
     if not history or not any(w in question for w in _FOLLOWUP_HINTS):
         return None
     for msg in reversed(history):
@@ -691,7 +737,8 @@ def answer(question: str, pdf_data: dict, index=None, use_llm: bool = True,
     """问答主入口：数字题确定性计算，文本题检索 + 可选 LLM，无引用则拒答。"""
     question = (question or "").strip()
     if not question:
-        return _refuse("")
+        return {"route": "refuse", "answer": "请输入问题。", "citations": [],
+                "confidence": 0.0, "basis": "空问题"}
     if len(question) > 300:
         question = question[:300]
     q = _norm(question)
@@ -707,12 +754,23 @@ def answer(question: str, pdf_data: dict, index=None, use_llm: bool = True,
 
     period = _period_intent(q)
 
+    explicit = _match_ratio_all(q)
+    if len(explicit) > 1:
+        if any(w in q for w in ("分别", "和", "与", "、", "以及")):
+            return _answer_multi(explicit, pdf_data, index, question, caliber)
+        return _clarify("这次问题包含多个指标：" + "、".join(explicit) + "。请指明其中一个。")
+
+    # 省略句中的显式指标优先（“那毛利率呢”“那营业收入呢”）
+    if not _is_numeric(q) and any(w in q for w in ("那", "呢")):
+        if len(explicit) == 1:
+            return _answer_ratio(explicit[0], pdf_data, index, question, caliber, period)
+        short_account = _match_account(q, _flat_data(pdf_data))
+        if short_account:
+            return _answer_account(short_account, question, _flat_data(pdf_data), index, period)
+
     if _is_numeric(q):
-        ratios = _match_ratio_all(q)
-        if len(ratios) > 1:
-            return _clarify("这次问题包含多个指标：" + "、".join(ratios) + "。请指明其中一个。")
-        if ratios:
-            return _answer_ratio(ratios[0], pdf_data, index, question, caliber, period)
+        if len(explicit) == 1:
+            return _answer_ratio(explicit[0], pdf_data, index, question, caliber, period)
         account = _match_account(q, _flat_data(pdf_data))
         if account:
             return _answer_account(account, question, _flat_data(pdf_data), index, period)

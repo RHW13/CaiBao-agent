@@ -19,14 +19,15 @@ _KEY_UNITS = {
 }
 
 
-def compare(results: dict):
+def compare(results: dict, caliber=None):
     """results: {公司名: pdf_data} → (明细表, 汇总表)。
 
     明细表 index=指标、columns=公司；汇总表给出均值/中位数/四分位与样本数。
+    caliber 与侧边栏口径保持一致，避免同会话不同页面口径不一致。
     """
     columns = {}
     for name, data in results.items():
-        ratios = compute_ratios(data)
+        ratios = compute_ratios(data, caliber=caliber)
         columns[name] = ratios.set_index("指标")["数值"]
     detail = pd.DataFrame(columns)
     detail = detail.reindex([i for i in KEY_INDICATORS if i in detail.index])

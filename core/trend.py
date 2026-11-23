@@ -11,7 +11,7 @@ from .ratios import build_data
 # (名称, 权重, 跟踪科目)
 _SIGNALS = [
     ("应收账款增速超营收", 20, "应收账款、回款政策"),
-    ("存货增速超营收", 20, "存货、跌价准备"),
+    ("存货增速高于营收增速", 20, "存货、跌价准备"),
     ("净利润与经营现金流背离", 25, "经营活动现金流、应收账款"),
     ("毛利率下滑", 15, "毛利率、营业成本"),
     ("合同负债下降", 20, "合同负债、在手订单"),
@@ -79,7 +79,7 @@ def divergence_signals(data: dict) -> list:
     ]
     details = [
         f"应收 {_pct(ar_g)} vs 营收 {_pct(rev_g)}",
-        f"存货 {_pct(inv_g)} vs 营收 {_pct(rev_g)}",
+        f"存货 {_pct(inv_g)} vs 营收 {_pct(rev_g)}（相对变化，两者同降也可能触发，不代表绝对积压）",
         f"净利润 {_amt(net_profit)}，经营现金流 {_amt(cash)}",
         f"毛利率 {_pct(gm_prev)} → {_pct(gm)}",
         f"合同负债 {_amt(contract_prev)} → {_amt(contract)}",
@@ -108,7 +108,8 @@ def backtest(series: pd.DataFrame, horizon: int = 1) -> dict:
     series 按时间升序。少于 3 期无法构成“触发→结果”，返回 insufficient。
     """
     if len(series) < 3:
-        return {"insufficient": True, "periods": len(series), "rows": []}
+        return {"insufficient": True, "periods": len(series), "rows": [],
+                "reason": "少于 3 期数据，多期回测未开放"}
 
     stats = {name: {"触发": 0, "命中": 0} for name, _, _ in _SIGNALS}
     for i in range(1, len(series) - horizon):

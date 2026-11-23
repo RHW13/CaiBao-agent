@@ -38,11 +38,11 @@ def _amt(v):
 
 
 def assemble(data: dict, results: dict = None, extra: dict = None, index=None,
-             use_llm: bool = True) -> dict:
+             use_llm: bool = True, caliber=None) -> dict:
     """汇编底稿。results 为多公司对比（{公司名: pdf_data}，≥2 家时生成对标章节）。"""
     meta = data.get("meta", {})
     data_map = build_data(data, extra)
-    ratios = compute_ratios(data, extra=extra)
+    ratios = compute_ratios(data, caliber=caliber, extra=extra)
     dims, dim_detail = five_dimension_scores(data_map)
     total = round(sum(dims.values()), 1)
     panel = trend_panel(data)
@@ -54,7 +54,7 @@ def assemble(data: dict, results: dict = None, extra: dict = None, index=None,
 
     bench = None
     if results and len(results) >= 2:
-        detail, summary = compare(results)
+        detail, summary = compare(results, caliber=caliber)
         bench = {"明细": detail, "汇总": summary}
 
     draft = {
@@ -109,8 +109,10 @@ def _facts(draft: dict) -> str:
             continue
         lines.append(f"{name} {row.iloc[0]['数值']:.4f}{row.iloc[0]['单位']}。")
     val = draft["估值"]["DCF"]
-    if val.get("ok"):
+    if val.get("ok") and val.get("applicable", True):
         lines.append(f"DCF 企业价值 {val['enterprise'] / 1e8:.2f} 亿元。")
+    elif val.get("ok"):
+        lines.append(f"估值不适用（{val.get('reason') or '不满足估值条件'}），未纳入结论。")
     if draft["对标"]:
         lines.append(f"对标样本 {draft['对标']['明细'].shape[1]} 家公司。")
     return "\n".join(lines)
@@ -149,8 +151,10 @@ def _rule_bullets(draft: dict) -> list:
             f"主要驱动因素为{top['因素']}（贡献 {top['贡献']:+.2%}）。"
         )
     val = draft["估值"]["DCF"]
-    if val.get("ok"):
+    if val.get("ok") and val.get("applicable", True):
         bullets.append(f"两阶段 DCF 测算企业价值 {val['enterprise'] / 1e8:.2f} 亿元。")
+    elif val.get("ok"):
+        bullets.append(f"估值不适用（{val.get('reason') or '不满足估值条件'}），未纳入结论。")
     return bullets
 
 
@@ -168,6 +172,7 @@ def conclusion_bullets(draft: dict, use_llm: bool = True) -> list:
                         {"role": "user", "content": f"事实：\n{facts}\n\n请输出结论。"},
                     ],
                     temperature=0,
+                    timeout=15,
                 )
                 text = (resp.choices[0].message.content or "").strip()
                 bullets = [ln.strip("-• ").strip() for ln in text.splitlines() if ln.strip()]

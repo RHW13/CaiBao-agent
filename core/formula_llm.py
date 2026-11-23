@@ -2,7 +2,7 @@
 import json
 
 from . import config
-from .evaluator import parse_formula, validate_ast, FormulaError
+from .evaluator import parse_formula, validate_ast, FormulaError, iter_vars
 
 _SYS_PROMPT = (
     "你是财报指标公式解析器。把用户描述转化为 JSON AST，只能使用如下结构：\n"
@@ -56,6 +56,7 @@ def _llm_ast(client, text: str):
                 {"role": "user", "content": text},
             ],
             temperature=0,
+            timeout=12,
         )
         content = resp.choices[0].message.content
         json_str = _extract_json(content)
@@ -121,15 +122,61 @@ def _apply_avg_map(formula: str) -> str:
     return formula
 
 
+_FIN_WORDS = ("收入", "营收", "利润", "资产", "负债", "权益", "现金", "毛利", "成本",
+              "费用", "存货", "应收", "应付", "股东", "周转", "比率", "净资产", "每股")
+
+
+def _looks_financial(text: str) -> bool:
+    return any(w in text for w in _FIN_WORDS) or "=" in text or "＝" in text
+
+
+def _parse_local(formula: str):
+    try:
+        return parse_formula(formula)
+    except FormulaError:
+        return None
+
+
+def missing_vars(ast, data: dict) -> list:
+    """返回公式中缺失（不在 data）的变量名，供界面精确提示。"""
+    if not ast:
+        return []
+    return [v for v in dict.fromkeys(iter_vars(ast, skip_nz=True)) if data.get(v) is None]
+
+
 def nl_to_ast(text: str) -> dict:
-    """自然语言/公式 -> {ast, source, formula, hint}。"""
+    """自然语言/公式 -> {ast, source, formula, hint}。规则优先，LLM 仅处理自然语言。"""
     t = str(text or "").strip()
     result = {"ast": None, "source": "rule", "formula": "", "hint": ""}
     if not t:
         result["hint"] = "请输入公式。"
         return result
 
-    # 1) LLM 优先
+    # 1) 规则模板优先：常规公式本地解析，避免 LLM 往返延迟
+    formula = _match_rule(t)
+    if formula:
+        ast_node = _parse_local(formula)
+        if ast_node is not None:
+            result.update(
+                ast=ast_node, formula=formula,
+                hint="（规则解析" + ("，已映射平均科目" if "_平均" in formula else "") + "）",
+            )
+            return result
+
+    # 2) 显式公式（含等号或除号）本地解析
+    if "=" in t or "＝" in t or "/" in t:
+        candidate = _apply_avg_map(_extract_formula(t))
+        ast_node = _parse_local(candidate)
+        if ast_node is not None:
+            result.update(ast=ast_node, formula=candidate, hint="（本地公式解析）")
+            return result
+
+    # 3) 非公式/非财务输入直接拒识，不调用 LLM
+    if not _looks_financial(t):
+        result["hint"] = "无法识别为公式，请使用「指标 = 公式」，例如：ROE = 净利润 / 平均净资产"
+        return result
+
+    # 4) 自然语言交给 LLM
     client = config.get_llm_client()
     if client is not None:
         ast_node = _llm_ast(client, t)
@@ -139,15 +186,5 @@ def nl_to_ast(text: str) -> dict:
             result["formula"] = _ast_to_text(ast_node) or _extract_formula(t)
             return result
 
-    # 2) 规则模板兜底
-    formula = _match_rule(t)
-    if not formula:
-        formula = _apply_avg_map(_extract_formula(t))
-    try:
-        ast_node = parse_formula(formula)
-        result["ast"] = ast_node
-        result["formula"] = formula
-        result["hint"] = "（规则解析" + ("，已映射平均科目" if "_平均" in formula else "") + "）"
-    except FormulaError as e:
-        result["hint"] = str(e) + " 请改写为「指标 = 公式」，例如：ROE = 净利润 / 平均净资产"
+    result["hint"] = "未能解析该描述，请改写为「指标 = 公式」，例如：ROE = 净利润 / 平均净资产"
     return result

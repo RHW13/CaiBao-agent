@@ -28,6 +28,13 @@ def forecast(pdf_data: dict, revenue_growth: float = None,
         profit, data.get("净利润_上期"))
     rev_missing = rev_g is None
     profit_missing = profit_g is None
+    warnings = []
+    if rev_g is not None and abs(rev_g) > 0.5:
+        warnings.append("营收增速绝对值超过 50%，机械外推结果可能失真。")
+    if profit_g is not None and abs(profit_g) > 0.5:
+        warnings.append("净利润增速绝对值超过 50%，机械外推结果可能失真。")
+    if rev_g is not None and profit_g is not None and rev_g * profit_g < 0:
+        warnings.append("营收与净利润增速方向相反，外推结果需谨慎。")
     rev_g = 0.0 if rev_g is None else rev_g
     profit_g = 0.0 if profit_g is None else profit_g
     cash_g = rev_g  # 经营现金流按营业收入增速外推，与 DCF 假设保持一致
@@ -46,6 +53,7 @@ def forecast(pdf_data: dict, revenue_growth: float = None,
         "cash_growth": cash_g,
         "revenue_growth_missing": rev_missing,
         "profit_growth_missing": profit_missing,
+        "warnings": warnings,
     }
 
 
@@ -86,14 +94,20 @@ def dcf(pdf_data: dict, wacc: float = 0.10, terminal_growth: float = 0.03,
     per_share = equity / shares if shares else None
 
     warnings = []
+    applicable = True
+    reason = ""
     if base < 0:
         warnings.append("基期经营现金流为负，DCF 结果参考意义有限。")
+        applicable, reason = False, "基期经营现金流为负"
     if growth_missing:
         warnings.append("同比增速均缺失，按 0 增长估值。")
     if equity is not None and equity < 0:
         warnings.append("股权价值为负，当前现金流/资本结构不支持 DCF 估值。")
+        if applicable:
+            applicable, reason = False, "股权价值为负"
     return {
-        "ok": True, "growth": growth, "base_fcf": base,
+        "ok": True, "applicable": applicable, "reason": reason,
+        "growth": growth, "base_fcf": base,
         "flows": flows, "pv_stage1": pv_stage1,
         "terminal_value": terminal, "pv_terminal": pv_terminal,
         "enterprise": enterprise, "net_debt": debt - (data.get("货币资金") or 0.0),

@@ -34,6 +34,7 @@ class NotesIndex:
     avgdl: float = 1.0
     n_docs: int = 0
     df_cache: dict = field(default_factory=dict)   # 词 -> 出现页数（按需计算并缓存）
+    by_page_text: dict = field(default_factory=dict)   # 页码 -> 原文（O(1) 查找）
 
     def _df(self, keyword: str) -> int:
         """词出现在多少页（IDF 用），按需统计并缓存，避免全词表预扫。"""
@@ -43,10 +44,9 @@ class NotesIndex:
         return self.df_cache[keyword]
 
     def page_text(self, page: int) -> str:
-        for pg in self.pages:
-            if pg["page"] == page:
-                return pg["text"]
-        return ""
+        if not self.by_page_text:
+            self.by_page_text = {p["page"]: p.get("text", "") for p in self.pages}
+        return self.by_page_text.get(page, "")
 
     @staticmethod
     def _snippet(text: str, keywords: list, pad: int = _PAD) -> str:

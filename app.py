@@ -15,10 +15,11 @@ from core.pdf_loader import ParseError
 from core.pdf_index import build_index
 from core.evidence import indicator_evidence, attach_evidence
 from core.ratios import compute_ratios, build_data, dupont_analysis, dupont_roe
-from core.formula_llm import nl_to_ast
+from core.formula_llm import nl_to_ast, missing_vars
 from core.evaluator import evaluate
 from core.risk import scan_risks
 from core.scores import altman_z, f_score, five_dimension_scores, radar_chart, grade
+from core.adapt import adaptation
 from core.trend import trend_panel, backtest
 from core.benchmark import compare, bar_chart, score_matrix
 from core.attribution import dupont_attribution, gross_margin_breakdown, mdna_evidence
@@ -270,7 +271,7 @@ def table_export_panel(prefix: str, page_name: str, tables: list, meta: dict) ->
             )
 
 
-@st.cache_data
+@st.cache_data(ttl=3600, max_entries=8)
 def parse_bytes(content: bytes) -> dict:
     """按文件内容缓存解析结果（避免切换页面/口径时重复解析 PDF）。"""
     with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as f:
@@ -366,7 +367,9 @@ def sidebar_identity() -> None:
                 st.session_state["_clear_token"] = True
                 for k in ("auth_user", "auth_token", "history_active", "nav_view",
                           "draft", "draft_key", "_table_pdf", "_history_no_save_sig",
-                          "_reg_done", "_memo", "uploader", "_upload_sig"):
+                          "_reg_done", "_memo", "uploader", "_upload_sig",
+                          "chat", "chat_company", "bench_results",
+                          "_qa_prompt", "_qa_nonce", "_qa_event"):
                     st.session_state.pop(k, None)
                 st.rerun()
             return
@@ -600,6 +603,11 @@ roe_caliber = st.sidebar.selectbox(
     "ROE 口径", ["标准", "期末口径"],
     help="标准＝净利润÷平均股东权益；期末口径＝净利润÷期末股东权益",
 )
+view_mode = st.sidebar.radio(
+    "视图模式", ["普通", "专业"], horizontal=True,
+    help="普通＝精简展示；专业＝显示口径、模型明细与置信度依据",
+)
+PRO_VIEW = view_mode == "专业"
 
 st.sidebar.subheader("市场价值（选填）")
 price = st.sidebar.number_input("每股市价（元）", min_value=0.0, value=0.0, step=0.1,
@@ -662,11 +670,19 @@ if qa_event and qa_event.get("action") == "ask":
     if _question and _nonce and _nonce != st.session_state.get("_qa_nonce"):
         st.session_state["_qa_nonce"] = _nonce
         _use_llm = st.session_state.get("qa_llm", get_llm_client() is not None)
-        _result = qa_answer(_question, data, index=index, use_llm=_use_llm, caliber=caliber_map)
+        _peers = [{"company": name, "pdf_data": pdf}
+                  for name, pdf in (st.session_state.get("bench_results") or {}).items()
+                  if pdf is not data][:4]
+        _history = [m for m in st.session_state.get("chat", [])
+                    if m.get("role") == "user"][-5:]
+        _result = qa_answer(_question, data, index=index, use_llm=_use_llm,
+                            caliber=caliber_map, history=_history, peers=_peers)
         st.session_state.chat.append({"role": "user", "content": _question})
         st.session_state.chat.append({
             "role": "assistant", "content": _result["answer"],
             "citations": _result["citations"],
+            "confidence": _result.get("confidence", 0.0),
+            "basis": _result.get("basis", ""),
         })
         st.rerun()
 
@@ -707,6 +723,11 @@ tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8, tab9, tab10, tab11 = st.tabs(
 )
 
 with tab1:
+    _unit = meta.get("unit") or "元"
+    if meta.get("unit_assumed"):
+        st.caption("未识别到金额单位声明，已按「元」处理，请核对原表。")
+    elif _unit != "元":
+        st.caption(f"原表单位：{_unit}（页面金额已统一换算为元）。")
     for w in data.get("warnings", []):
         st.warning(w)
     unknown = sorted(set(data.get("unknown_accounts", [])))
@@ -753,6 +774,9 @@ with tab2:
     c4.metric("溯源待确认", int((ratios["置信"] != "").sum()))
     if ok < len(ratios):
         st.caption("未计算的指标需在左侧补充每股市价、每股股利或折旧摊销。")
+    _period = adaptation(data)
+    if not _period["annualized"]:
+        st.caption(f"{_period['period_label']}：报告期值，未年化。")
 
     ratio_blocks = []
     for cat in ratios["板块"].drop_duplicates():
@@ -763,12 +787,14 @@ with tab2:
         })
     for block in ratio_blocks:
         st.subheader(block["name"])
+        frame = (block["frame"] if PRO_VIEW
+                 else block["frame"].drop(columns=["口径", "备注"], errors="ignore"))
         st.dataframe(
-            block["frame"],
+            frame,
             width="stretch",
             hide_index=True,
             column_config={
-                "数值": st.column_config.NumberColumn(format="%.4f"),
+                "数值": st.column_config.NumberColumn(format="%.4f" if PRO_VIEW else "%.2f"),
                 "重要性": st.column_config.TextColumn(width="small"),
                 "溯源": st.column_config.TextColumn(width="small"),
             },
@@ -861,7 +887,11 @@ with tab5:
             shown = r.get("formula") or formula
             st.write(f"解析来源：{source}　|　公式：{shown}")
             if val is None:
-                st.warning("结果不可计算（数据缺失或分母为 0）。")
+                gaps = missing_vars(r["ast"], d)
+                if gaps:
+                    st.warning("结果不可计算：缺少 " + "、".join(gaps) + "。请补充对应科目数据。")
+                else:
+                    st.warning("结果不可计算：分母为 0，请检查公式或数据。")
             else:
                 st.metric("结果", f"{val:.4f}")
             if r.get("hint"):
@@ -904,6 +934,10 @@ with tab6:
         st.info("未命中规则信号。")
 
     st.subheader("风险评分（M5）")
+    _adapt = adaptation(data)
+    if not _adapt["altman_applicable"]:
+        st.warning("通用工业模型不适用于银行/保险：" + "；".join(_adapt["reasons"])
+                   + "。以下模型结论标注为「不适用」。")
     vals = memo(f"valdata|{file_key}", lambda: build_data(data, extra))
     market_value = price * vals["股本"] if price and vals.get("股本") else None
     alt = altman_z(vals, market_value=market_value)
@@ -912,10 +946,13 @@ with tab6:
     total = sum(dim_scores.values())
 
     s1, s2, s3, s4 = st.columns(4)
-    s1.metric("Altman Z", "—" if alt["z"] is None else f"{alt['z']:.2f}", alt["zone"])
+    if _adapt["altman_applicable"]:
+        s1.metric("Altman Z", "—" if alt["z"] is None else f"{alt['z']:.2f}", alt["zone"])
+    else:
+        s1.metric("Altman Z", "不适用", "金融企业")
     s2.metric("F 分数", f"{f['score']} / {f.get('denominator', 9)}")
-    s3.metric("五维总分", f"{total:.0f} / 100")
-    s4.metric("综合评级", grade(total))
+    s3.metric("五维总分", f"{total:.0f} / 100" if _adapt["five_dim_applicable"] else "不适用")
+    s4.metric("综合评级", grade(total) if _adapt["five_dim_applicable"] else "不适用")
 
     help_key = st.session_state.get("risk_help")
     h1, h2, h3, h4 = st.columns(4)
@@ -941,15 +978,16 @@ with tab6:
             st.markdown(RISK_HELP[help_key]["body"])
 
     st.plotly_chart(radar_chart(dim_scores), width="stretch")
-    with st.expander(f"Altman Z 分项（{alt['model']}）"):
-        st.dataframe(
-            pd.DataFrame([{"变量": k, "取值": v} for k, v in alt["parts"].items()]),
-            width="stretch", hide_index=True,
-        )
-    with st.expander("Piotroski F 分数明细"):
-        st.dataframe(pd.DataFrame(f["rows"]), width="stretch", hide_index=True)
-    with st.expander("五维评分明细"):
-        st.dataframe(pd.DataFrame(dim_detail), width="stretch", hide_index=True)
+    if PRO_VIEW:
+        with st.expander(f"Altman Z 分项（{alt['model']}）"):
+            st.dataframe(
+                pd.DataFrame([{"变量": k, "取值": v} for k, v in alt["parts"].items()]),
+                width="stretch", hide_index=True,
+            )
+        with st.expander("Piotroski F 分数明细"):
+            st.dataframe(pd.DataFrame(f["rows"]), width="stretch", hide_index=True)
+        with st.expander("五维评分明细"):
+            st.dataframe(pd.DataFrame(dim_detail), width="stretch", hide_index=True)
 
 with tab7:
     st.caption("5 条背离规则独立打分；预警分 = 触发信号权重之和（满分 100）。")
@@ -972,8 +1010,8 @@ with tab7:
     bt = backtest(panel["series"])
     if bt["insufficient"]:
         st.info(
-            f"历史回测：当前仅 {bt['periods']} 期，样本不足（需 ≥3 期），"
-            "暂不计算命中率。上传同公司连续多期年报后可回测。"
+            f"历史回测：当前仅 {bt['periods']} 期，样本不足（需 ≥3 期）。"
+            "多期历史拼接与回测尚未开放，本页仅展示现有两期信号。"
         )
     else:
         st.dataframe(
@@ -992,7 +1030,7 @@ with tab8:
     if len(files) > MAX_BENCH_FILES:
         st.warning(f"一次最多对比 {MAX_BENCH_FILES} 家公司，已仅取前 {MAX_BENCH_FILES} 份。")
         files = files[:MAX_BENCH_FILES]
-    results = {meta.get("company") or uploaded.name: data}
+    results = {meta.get("company") or source.name: data}
     for file in files:
         try:
             parsed = parse_bytes(file.getvalue())
@@ -1007,7 +1045,19 @@ with tab8:
     else:
         st.session_state["bench_results"] = results
         with st.spinner("计算对标指标…"):
-            detail, summary = compare(results)
+            detail, summary = compare(results, caliber=caliber_map)
+        info = []
+        for name, pdf in results.items():
+            ad = adaptation(pdf)
+            info.append({
+                "公司": name,
+                "行业": "银行/金融" if ad["is_financial"] else "非金融",
+                "报告期": ad["period_label"],
+                "原表单位": (pdf.get("meta") or {}).get("unit") or "元",
+            })
+        st.dataframe(pd.DataFrame(info), width="stretch", hide_index=True)
+        if len({r["行业"] for r in info}) > 1 or len({r["报告期"] for r in info}) > 1:
+            st.warning("样本存在跨行业或跨报告期混排，均值与排名仅供参考。")
         st.subheader("指标对比（本期）")
         st.dataframe(
             detail, width="stretch",
@@ -1095,7 +1145,14 @@ with tab9:
 
     dcf_result = dcf(data, wacc=wacc, terminal_growth=terminal_growth,
                      growth_adjust=growth_adjust)
-    if dcf_result["ok"]:
+    _dcf_adapt = adaptation(data)
+    if not _dcf_adapt["dcf_applicable"]:
+        st.error("DCF 不适用（金融企业）：" + "；".join(_dcf_adapt["reasons"]))
+    elif dcf_result["ok"] and not dcf_result.get("applicable", True):
+        st.error(f"DCF 不适用：{dcf_result.get('reason') or '不满足估值条件'}。不输出单点估值。")
+        if dcf_result.get("warning"):
+            st.warning(dcf_result["warning"])
+    elif dcf_result["ok"]:
         d1, d2, d3 = st.columns(3)
         d1.metric("企业价值（亿元）", f"{dcf_result['enterprise'] / 1e8:.2f}")
         d2.metric("股权价值（亿元）", f"{dcf_result['equity'] / 1e8:.2f}")
@@ -1117,7 +1174,7 @@ with tab9:
 
 with tab10:
     st.caption("数字题由系统直接计算；文本题检索原文并强制标注页码；无依据时拒答。")
-    company_key = meta.get("company") or uploaded.name
+    company_key = f"{file_key}|{meta.get('period') or ''}"
     if st.session_state.get("chat_company") != company_key:
         st.session_state.chat = []
         st.session_state.chat_company = company_key
@@ -1133,7 +1190,10 @@ with tab10:
         with st.chat_message(msg["role"]):
             st.markdown(msg["content"])
             if msg.get("confidence") is not None:
-                st.caption(f"置信度 {msg['confidence']:.0%} · {msg.get('basis', '')}")
+                if PRO_VIEW:
+                    st.caption(f"置信度 {msg['confidence']:.0%} · {msg.get('basis', '')}")
+                else:
+                    st.caption(f"置信度 {msg['confidence']:.0%}")
             for citation in msg.get("citations", []):
                 label = f"{citation['company']} " if citation.get("company") else ""
                 with st.expander(f"{label}第 {citation['page']} 页"):
@@ -1197,10 +1257,16 @@ with tab11:
     if bench_data:
         st.caption(f"对标章节将并入 {len(bench_data)} 家公司。")
 
+    _draft_adapt = adaptation(data)
+    st.caption(
+        f"报告期：{_draft_adapt['period_label']}｜原表单位：{meta.get('unit') or '元'}"
+        + ("｜报告期值未年化" if not _draft_adapt["annualized"] else "")
+    )
     if st.button("生成底稿", type="primary"):
         with st.spinner("汇编底稿…"):
             st.session_state["draft"] = assemble(
-                data, results=bench_data, extra=extra, index=index, use_llm=use_llm_draft,
+                data, results=bench_data, extra=extra, index=index,
+                use_llm=use_llm_draft, caliber=caliber_map,
             )
 
     draft = st.session_state.get("draft")

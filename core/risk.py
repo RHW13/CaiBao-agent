@@ -194,6 +194,7 @@ def llm_signals(notes, per_type: int = 2):
                         {"role": "user", "content": f"信号类型：{type_}\n原文片段：\n{block}"},
                     ],
                     temperature=0,
+                    timeout=15,
                 )
                 content = resp.choices[0].message.content or ""
                 start, end = content.find("["), content.rfind("]")

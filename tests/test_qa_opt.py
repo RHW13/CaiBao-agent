@@ -97,11 +97,16 @@ def test_validate_answer_rejects_unknown_numbers():
     assert validate_answer("营业收入为 8.8 亿元 [第12页]。", citations) == ""
 
 
-def test_ambiguous_ratio_clarifies(pdf_data, index):
+def test_multi_indicator_answered(pdf_data, index):
     result = answer("毛利率和净利率分别是多少", pdf_data, index=index, use_llm=False)
-    assert result["route"] == "clarify"
+    assert result["route"] == "ratio"
     assert "销售毛利率" in result["answer"]
     assert "销售净利率" in result["answer"]
+
+
+def test_ambiguous_ratio_clarifies(pdf_data, index):
+    result = answer("毛利率净利率哪个高", pdf_data, index=index, use_llm=False)
+    assert result["route"] == "clarify"
 
 
 def test_performance_budget(pdf_data, index):

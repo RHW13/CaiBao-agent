@@ -124,6 +124,7 @@ def _llm_pick(account: str, candidates: list):
             model=config.get_llm_model(),
             messages=[{"role": "user", "content": prompt}],
             temperature=0,
+            timeout=15,
         )
         content = resp.choices[0].message.content or ""
         start, end = content.find("{"), content.rfind("}")

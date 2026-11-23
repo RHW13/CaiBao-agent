@@ -1,10 +1,12 @@
 """三表结构化：将 PDF 词条重建为 资产负债表 / 利润表 / 现金流量表 DataFrame。"""
 import re
+from datetime import date
 
 import pandas as pd
 
 from . import pdf_loader
 from .mapping import clean_account, normalize_account, get_aliases
+from .units import detect_unit
 
 # 各报表的结束锚点（规范科目名）；解析到即停止，避免把母公司报表并入
 END_MARKERS = {
@@ -194,6 +196,9 @@ def _merge_bbox(meta: dict, row_meta: dict, extra_text: str) -> None:
 _DATE_ROW_RE = re.compile(r"^\d{0,4}年?\d{0,2}月\d{1,2}日?$")
 # 报告期：年度 / 半年度 / 第一季度 / 第三季度 / 中期（兼容「2025年度报告」写法）
 _PERIOD_RE = re.compile(r"(20\d{2})\s*年\s*(半年度|第[一三]季度|年度|度|中期)?\s*报告")
+# 兼容「2026半年度报告」「2026年度报告」等省略「年」的写法
+_PERIOD_RE_LOOSE = re.compile(r"(20\d{2})\s*(半年度|第[一三]季度|年度)\s*报告")
+_MAX_YEAR = date.today().year + 1
 # 封面用中文数字年份（如「二〇二六年半年度报告」）时的兜底
 _CN_YEAR_RE = re.compile(r"([二〇零一二三四五六七八九]{4})年")
 _CN_DIGIT = {"〇": "0", "零": "0", "一": "1", "二": "2", "三": "3", "四": "4",
@@ -600,13 +605,37 @@ def _parse_statement(pages: list, start_page: int, end_markers: list, stop_page:
     return rows_data, unknown, blanks
 
 
-def _to_dataframe(rows_data: list, stmt: str) -> pd.DataFrame:
+def _to_dataframe(rows_data: list, stmt: str, scale: float = 1.0) -> pd.DataFrame:
     if stmt == "balance_sheet":
         cols = ["科目", "本期期末", "上期期末"]
     else:
         cols = ["科目", "本期金额", "上期金额"]
-    records = [{"科目": r["name"], cols[1]: r["本期"], cols[2]: r["上期"]} for r in rows_data]
+
+    def scaled(value):
+        return None if value is None or pd.isna(value) else float(value) * scale
+
+    records = [{"科目": r["name"], cols[1]: scaled(r["本期"]), cols[2]: scaled(r["上期"])}
+               for r in rows_data]
     return pd.DataFrame(records, columns=cols)
+
+
+def _valid_year(year: str) -> bool:
+    return str(year).isdigit() and 1990 <= int(year) <= _MAX_YEAR
+
+
+def _period_from_text(text: str):
+    """要求年份与「报告」同时出现，避免把正文里的年份当成报告期。"""
+    for rx in (_PERIOD_RE, _PERIOD_RE_LOOSE):
+        m = rx.search(text)
+        if not (m and _valid_year(m.group(1))):
+            continue
+        raw = m.group(2) or "年度"
+        if raw == "中期":
+            return m.group(1), "半年度报告"
+        if raw in ("年度", "度"):
+            return m.group(1), "年度报告"
+        return m.group(1), raw + "报告"
+    return "", ""
 
 
 def _extract_meta(pages: list) -> dict:
@@ -617,39 +646,33 @@ def _extract_meta(pages: list) -> dict:
     """
     year = ""
     period = ""
-    company = ""
+    candidates = []
     for pg in pages[:12]:
         text = pg["text"]
-        if not (year and period):
-            p = _PERIOD_RE.search(text)
-            if p:
-                year = p.group(1)
-                raw = p.group(2) or "年度"
-                if raw == "中期":
-                    period = "半年度报告"
-                elif raw in ("年度", "度"):
-                    period = "年度报告"
-                else:  # 半年度 / 第一季度 / 第三季度
-                    period = raw + "报告"
-        if not company:
-            c = _COMPANY_RE.search(text)
-            if c:
-                company = _clean_company(c.group(1), "释义" in text)
-        if company and year:
-            break
+        if not year:
+            found_year, found_period = _period_from_text(text)
+            if found_year:
+                year, period = found_year, found_period
+        c = _COMPANY_RE.search(text)
+        if c:
+            name = _clean_company(c.group(1), "释义" in text)
+            if name:
+                candidates.append((_company_score(name, text, pg["page"]), -pg["page"], name))
+    company = max(candidates)[2] if candidates else ""
     if not year:
-        # 封面年份可能写作「二〇二六」或散落在前几页正文中
-        for pg in pages[:12]:
-            m = re.search(r"(20\d{2})\s*年", pg["text"])
-            if m:
-                year = m.group(1)
-                break
+        # 正文年份兜底：取前 12 页中的最大合法年份，避免「成立于 2005 年」之类噪声
+        candidates = [y for pg in pages[:12]
+                      for y in re.findall(r"(20\d{2})\s*年", pg["text"]) if _valid_year(y)]
+        if candidates:
+            year = max(candidates)
     if not year:
         for pg in pages[:12]:
             m = _CN_YEAR_RE.search(pg["text"])
             if m:
-                year = "".join(_CN_DIGIT.get(c, "") for c in m.group(1))
-                break
+                cn_year = "".join(_CN_DIGIT.get(c, "") for c in m.group(1))
+                if _valid_year(cn_year):
+                    year = cn_year
+                    break
     if not period:
         for pg in pages[:12]:
             for kw, label in _PERIOD_KWS:
@@ -658,19 +681,76 @@ def _extract_meta(pages: list) -> dict:
                     break
             if period:
                 break
+    if not company:
+        for pg in pages[:6]:
+            m = re.search(r"股票简称\s*[:：]?\s*([\u4e00-\u9fa5A-Za-z（）()]{2,20})", pg["text"])
+            if m:
+                company = _clean_company(m.group(1))
+                break
     return {"company": company, "year": year, "period": period or "年度报告"}
 
 
+_COMPANY_BODY_RE = re.compile(
+    r"[\u4e00-\u9fa5A-Za-z（）()·]{2,40}?(?:股份有限公司|有限责任公司|有限公司)")
+_COMPANY_SHORT_RE = re.compile(r"[\u4e00-\u9fa5A-Za-z（）()·]{2,40}?(?:银行|集团)")
+_COMPANY_PREFIX_RE = re.compile(
+    r"^(?:本行|本公司|公司|发行人|股票简称\s*[:：]?|"
+    r"[二〇零一二三四五六七八九]{4}年?[^，。；\s]{0,10}?报告?|"
+    r"(?:20\d{2}年?)?(?:半年度|年度|第[一三]季度)?报告)")
+
+
+_BAD_NAME_WORDS = ("简称", "监管", "交易所", "委员会", "国务院", "财政部", "银行间", "章程")
+
+
+def _company_score(name: str, text: str, page_no: int) -> int:
+    """公司名候选打分：封面 + 带报告标题 + 完整公司后缀优先，释义/机构名降权。"""
+    score = 0
+    if page_no <= 5:
+        score += 2
+    if "报告" in text[:120]:
+        score += 2
+    if name.endswith("股份有限公司"):
+        score += 3
+    elif name.endswith(("有限责任公司", "有限公司")):
+        score += 1
+    if "释义" in text:
+        score -= 2
+    return score
+
+
 def _clean_company(name: str, glossary: bool = False) -> str:
-    """清理公司名多余前缀。
+    """清理公司名多余前缀并截取完整主体；无法可靠识别时返回空串。
 
     释义页常写成「简称指全称」的形式（如「隆平高科指袁隆平农业高科技股份有限公司」），
     只有在释义页才按「指」切分，避免误伤名称本身含「指」的公司（如「指南针」）。
     """
-    name = name.strip(" ）)")
+    name = (name or "").strip(" （）()\t\r\n")
+    if not name:
+        return ""
     if glossary and "指" in name:
         name = name.rsplit("指", 1)[1]
-    return name.strip(" ）)")
+    for marker in ("简称", "法定中文名称", "中文名称", "公司名称", "名称"):
+        if marker in name:
+            tail = name.rsplit(marker, 1)[1].strip(" ：:及和、，,")
+            if len(tail) >= 4:
+                name = tail
+                break
+    for _ in range(3):
+        cleaned = _COMPANY_PREFIX_RE.sub("", name).strip(" ：:，,。")
+        if cleaned == name:
+            break
+        name = cleaned
+    name = name.split()[0] if name.split() else name
+    body = _COMPANY_BODY_RE.search(name) or _COMPANY_SHORT_RE.search(name)
+    if body:
+        name = body.group(0)
+    if not (4 <= len(name) <= 40):
+        return ""
+    if not any(k in name for k in ("公司", "银行", "集团")):
+        return ""
+    if any(w in name for w in _BAD_NAME_WORDS):
+        return ""
+    return name.strip(" （）()")
 
 
 def _check_identity(df, warnings: list) -> None:
@@ -700,19 +780,31 @@ def load_pdf(path: str) -> dict:
     """
     pages = pdf_loader.extract_pages(path)
     starts = pdf_loader.detect_statement_pages(pages)
+    unit_info = detect_unit(pages, starts)
+    meta = _extract_meta(pages)
+    meta.update({
+        "unit": unit_info["unit"],
+        "unit_scale": unit_info["scale"],
+        "unit_confidence": unit_info["confidence"],
+        "unit_page": unit_info["page"],
+        "unit_assumed": unit_info["confidence"] == 0,
+    })
 
     result = {
         "balance_sheet": None,
         "income": None,
         "cashflow": None,
         "pages": pages,
-        "meta": _extract_meta(pages),
+        "meta": meta,
         "unknown_accounts": [],
         "blank_accounts": {"balance_sheet": [], "income": [], "cashflow": []},
         "warnings": [],
         "traces": {"balance_sheet": [], "income": [], "cashflow": []},
         "stmt_starts": starts,
     }
+    if unit_info["scale"] != 1:
+        result["warnings"].append(
+            f"原表单位为{unit_info['unit']}，已统一换算为元后再计算。")
 
     labels = {"balance_sheet": "资产负债表", "income": "利润表", "cashflow": "现金流量表"}
     # 结构校验：识别到的页面必须包含该表的关键科目，否则视为误命中的附注或分析页
@@ -748,7 +840,7 @@ def load_pdf(path: str) -> dict:
             )
             result["stmt_starts"][stmt] = None
             continue
-        result[stmt] = _to_dataframe(rows_data, stmt)
+        result[stmt] = _to_dataframe(rows_data, stmt, unit_info["scale"])
         if stmt == "balance_sheet":
             _check_identity(result[stmt], result["warnings"])
         result["unknown_accounts"].extend(unknown)
@@ -776,5 +868,11 @@ def load_pdf(path: str) -> dict:
                 f"检测到 {blank} 页无文字层（疑似扫描图片）；若财务报表位于其中，"
                 "当前无法提取，请提供电子版（有文字层）报表。"
             )
+        income = result.get("income")
+        if income is not None:
+            names = set(income["科目"])
+            if not names & {"营业收入", "营业总收入"}:
+                result["warnings"].append(
+                    "利润表未识别到「营业收入 / 营业总收入」，营收类指标可能缺失。")
 
     return result
