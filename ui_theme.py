@@ -202,6 +202,33 @@ iframe[title*="identity_widget"]{
 [data-testid="stCustomComponentV1"], .stCustomComponentV1{
   height:0 !important; min-height:0 !important; margin:0 !important; padding:0 !important;
 }
+
+/* ---------- 风险总结卡片 ---------- */
+.cb-summary{
+  background:#fff; border:1px solid var(--line); border-radius:var(--radius);
+  padding:12px 16px; margin:8px 0 12px; box-shadow:0 4px 14px rgba(18,52,94,.05);
+  color:var(--text); font-size:14px; line-height:1.75;
+}
+.cb-risk-point{ position:relative; }
+
+/* 原文引用标记 + 悬浮预览 */
+.cb-cite{
+  position:relative; display:inline-block; color:var(--blue);
+  border-bottom:1px dashed var(--blue); cursor:default; font-size:12.5px;
+  padding:0 2px; white-space:nowrap;
+}
+.cb-cite .cb-tip{
+  display:none; position:absolute; bottom:135%; left:0; z-index:20;
+  width:max-content; max-width:420px; padding:8px 11px;
+  background:#12345E; color:#fff; border-radius:8px;
+  font-size:12.5px; line-height:1.6; white-space:normal;
+  box-shadow:0 10px 26px rgba(18,52,94,.28);
+}
+.cb-cite .cb-tip::after{
+  content:""; position:absolute; top:100%; left:14px;
+  border:6px solid transparent; border-top-color:#12345E;
+}
+.cb-cite:hover .cb-tip{ display:block; }
 </style>
 """
 

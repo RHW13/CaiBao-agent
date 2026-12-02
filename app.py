@@ -5,6 +5,7 @@
 import os
 import tempfile
 from datetime import datetime
+from html import escape as _html_escape
 
 import pandas as pd
 import streamlit as st
@@ -19,6 +20,7 @@ from core.formula_llm import nl_to_ast, missing_vars
 from core.evaluator import evaluate
 from core.risk import scan_risks
 from core.scores import altman_z, f_score, five_dimension_scores, radar_chart, grade
+from core.risk_summary import risk_summary, cite_html
 from core.adapt import adaptation
 from core.trend import trend_panel, backtest
 from core.benchmark import compare, bar_chart, score_matrix
@@ -1007,6 +1009,53 @@ with tab6:
             st.dataframe(pd.DataFrame(f["rows"]), width="stretch", hide_index=True)
         with st.expander("五维评分明细"):
             st.dataframe(pd.DataFrame(dim_detail), width="stretch", hide_index=True)
+
+    st.subheader("风险总结与投资建议")
+    use_summary = st.toggle(
+        "生成风险总结", value=False, key="risk_summary",
+        help="开启后综合风险信号与五维评分生成归纳；LLM 优先，失败自动回退规则模板。",
+    )
+    if use_summary:
+        summary = risk_summary(
+            signals, dim_scores, dim_detail,
+            use_llm=get_llm_client() is not None,
+        )
+        if summary["note"]:
+            st.caption(summary["note"])
+        if not summary["risk_points"] and not summary["paths"]:
+            st.info("暂无可总结的风险数据：未命中信号且五维评分均缺失。")
+        else:
+            st.markdown("##### 核心风险点")
+            if summary["risk_points"]:
+                for p in summary["risk_points"]:
+                    body = _html_escape(p["text"])
+                    for c in p.get("citations") or []:
+                        body = body.replace(
+                            f"[第{c['page']}页]",
+                            cite_html(c["page"], c["quote"]),
+                        )
+                    st.markdown(f"<div class='cb-summary cb-risk-point'>{body}</div>",
+                                unsafe_allow_html=True)
+            else:
+                st.caption("未识别到需要重点关注的明确风险点。")
+
+            st.markdown("##### 评分优化路径")
+            if summary["paths"]:
+                st.dataframe(
+                    pd.DataFrame([
+                        {"维度": p["维度"], "检查项": p["检查项"], "当前": p["当前"],
+                         "改善动作": p["改善动作"], "单项提升": f"+{p['提升分值']:.1f} 分"}
+                        for p in summary["paths"]
+                    ]),
+                    width="stretch", hide_index=True,
+                    column_config={"维度": st.column_config.TextColumn(width="small")},
+                )
+            else:
+                st.caption("五维评分均无未通过项，暂无需优化路径。")
+
+            st.markdown("##### 投资参考建议")
+            st.markdown(summary["investment_advice"])
+            st.caption("仅当改善落地并经后续财报数据验证后适用，不构成投资承诺。")
 
 with tab7:
     st.caption("5 条背离规则独立打分；预警分 = 触发信号权重之和（满分 100）。")
