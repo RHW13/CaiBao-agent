@@ -164,6 +164,12 @@ def build_data(statements: dict, extra: dict = None, approx: set = None) -> dict
         for k, v in extra.items():
             if v is not None:
                 data[k] = float(v)
+    derived = statements.get("derived") or {}
+    for k, v in derived.items():
+        if not k.startswith("_") and v is not None:
+            data.setdefault(k, float(v))
+    if derived.get("_pages"):
+        data["_derived_pages"] = derived["_pages"]
     _apply_blank_accounts(statements, data)
     _resolve_revenue(data)
     _normalize_signs(data)

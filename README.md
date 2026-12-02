@@ -150,6 +150,9 @@ docker compose logs -f       # Ctrl+C 退出日志
 
 浏览器打开 `http://<服务器IP>:8501`，上传一份年报验证解析、比率、问答与底稿导出。
 
+> `docker-compose.yml` 已把宿主机 `./data` 挂载为 `/app/data`，账号、登录态与上传历史
+> 在 `docker compose up -d --build` 重建容器后仍然保留。请勿删除服务器上的 `data/` 目录。
+
 > 安全提示：容器端口默认只绑定回环地址（`127.0.0.1:8501`），需按第 5 节配置
 > Nginx 反代与访问密码后再对外提供服务。确需临时从局域网直连（不建议公网），
 > 用 `APP_BIND=0.0.0.0 docker compose up -d` 启动，再访问 `http://<服务器IP>:8501`。
@@ -273,12 +276,23 @@ git push -u origin main
 DEEPSEEK_API_KEY = "sk-xxxx"
 DEEPSEEK_BASE_URL = "https://api.deepseek.com"
 DEEPSEEK_MODEL = "deepseek-chat"
+
+# 可选：固定登录账号。Community Cloud 的磁盘是临时的，应用休眠/重启后
+# accounts.json 会被清空；配置下面两项后，每次启动会自动补建该账号。
+CB_BOOTSTRAP_USER = "your-name"
+CB_BOOTSTRAP_PASSWORD = "your-password"
 ```
 
 6. 保存后点击 **Reboot app** 使密钥生效。之后打开公网链接即可上传财报并完成全流程分析。
 
 > 代码已兼容两种配置来源：本地读 `.env`，云端自动读 `st.secrets`（见 `core/config.py`）。
 > 未配置密钥也能部署，只是问答与结论会退回「原文摘录 / 规则模板」。
+
+> **账号与历史持久化**：Community Cloud 的文件系统是临时的，应用休眠或重启后
+> 自行注册的账号、上传历史都会被清空（表现为“用户名或密码错误”）。如需长期使用，
+> 请改用上面的 Docker 部署（已挂载 `data/` 数据卷）；若必须用 Community Cloud，
+> 可配置 `CB_BOOTSTRAP_USER` / `CB_BOOTSTRAP_PASSWORD` 保证账号每次重启后自动恢复，
+> 但上传历史仍需外部持久化存储才能跨重启保留。
 
 ### 五、部署常见错误
 

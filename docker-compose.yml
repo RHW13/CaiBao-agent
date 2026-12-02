@@ -12,3 +12,7 @@ services:
       - .env
     environment:
       TZ: Asia/Shanghai
+    volumes:
+      # 账号、登录态与上传历史都写在 data/ 下；挂载到宿主机，
+      # 重建容器（docker compose up -d --build）后不会丢失。
+      - ./data:/app/data

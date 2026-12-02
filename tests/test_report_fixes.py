@@ -169,3 +169,73 @@ def test_benchmark_passes_caliber(monkeypatch, pdf_data):
     caliber = {"净资产收益率(ROE)": "期末口径"}
     benchmark.compare({"甲公司": pdf_data}, caliber=caliber)
     assert seen["caliber"] == caliber
+
+
+def test_deducted_profit_extracted_and_answered(pdf_data, index):
+    result = answer("扣非净利润是多少？", pdf_data, index=index, use_llm=False)
+    assert result["route"] == "account"
+    assert "扣除非经常性损益的净利润" in result["answer"]
+    assert "34,585,400" in result["answer"]
+
+
+def test_compound_ratio_answered(pdf_data, index):
+    result = answer("经营现金流和扣非净利润的比值是多少？", pdf_data, index=index, use_llm=False)
+    assert "3.03" in result["answer"]
+    assert "扣除非经常性损益的净利润" in result["answer"]
+
+
+def test_growth_comparison_answered(pdf_data, index):
+    result = answer("应收账款增速是否高于营业收入增速？", pdf_data, index=index, use_llm=False)
+    assert result["answer"].startswith(("是", "否"))
+    assert "个百分点" in result["answer"]
+
+
+def test_missing_deducted_profit_refused(pdf_data, index, monkeypatch):
+    import core.qa as qa_mod
+    monkeypatch.setattr(qa_mod, "_flat_data", lambda _: {"净利润": 1.0, "营业收入": 2.0})
+    result = answer("扣非净利润是多少？", pdf_data, index=index, use_llm=False)
+    assert result["route"] == "refuse"
+    assert "不能用净利润代替" in result["answer"]
+
+
+def test_goodwill_question_refused_without_substitution(pdf_data, index):
+    result = answer("商誉占净资产的比例是多少？", pdf_data, index=index, use_llm=False)
+    assert result["route"] == "refuse"
+    assert "商誉" in result["answer"]
+
+
+def test_audit_opinion_disclosure(pdf_data, index):
+    result = answer("审计意见是什么？", pdf_data, index=index, use_llm=False)
+    assert result["route"] == "disclosure"
+    assert "标准无保留意见" in result["answer"]
+    assert result["citations"]
+
+
+def test_dividend_plan_disclosure(pdf_data, index):
+    result = answer("分红率和股息率是多少？", pdf_data, index=index, use_llm=False)
+    assert result["route"] == "disclosure"
+    assert "每 10 股" in result["answer"]
+    assert "股利支付率" in result["answer"]
+
+
+def test_shareholders_disclosure(pdf_data, index):
+    result = answer("前十大股东和机构持仓有什么变化？", pdf_data, index=index, use_llm=False)
+    assert result["route"] == "disclosure"
+    assert result["citations"]
+
+
+def test_business_structure_disclosure(pdf_data, index):
+    result = answer("分业务和分地区的收入结构是怎样的？", pdf_data, index=index, use_llm=False)
+    assert result["route"] == "disclosure"
+    assert result["citations"]
+
+
+def test_risk_notes_disclosure(pdf_data, index):
+    result = answer("大额担保、未决诉讼、关联交易情况如何？", pdf_data, index=index, use_llm=False)
+    assert result["route"] == "disclosure"
+    assert "担保" in result["answer"]
+
+
+def test_net_profit_mentions_parent(pdf_data, index):
+    result = answer("净利润是多少？", pdf_data, index=index, use_llm=False)
+    assert "归母净利润" in result["answer"]

@@ -638,6 +638,39 @@ def _period_from_text(text: str):
     return "", ""
 
 
+_DEDUCT_RE = re.compile(
+    r"扣除非经常性损益的净利润为?\s*(-?[\d,]+(?:\.\d+)?)\s*(亿元|万元|元)?")
+_DEDUCT_YOY_RE = re.compile(r"较上年同期(上升|增长|增加|下降|减少)([\d.]+)%")
+
+
+def _extract_derived(pages: list) -> dict:
+    """抽取三表之外的常用口径：扣非净利润及其同比。
+
+    「扣除非经常性损益的净利润」通常只在「主要会计数据 / 经营情况讨论」正文出现，
+    不进入三表；此处按“扣非净利润为 X 万元，较上年同期上升/下降 Y%”抽取，
+    并按增速反推上期，供经营现金流覆盖倍数等投资者常用比值使用。
+    """
+    derived = {}
+    for pg in pages:
+        text = pg.get("text") or ""
+        m = _DEDUCT_RE.search(text)
+        if not m:
+            continue
+        scale = {"亿元": 1e8, "万元": 1e4, "元": 1.0}.get(m.group(2) or "元", 1.0)
+        current = float(m.group(1).replace(",", "")) * scale
+        derived["扣除非经常性损益的净利润"] = current
+        derived["_pages"] = {"扣除非经常性损益的净利润": pg["page"]}
+        yoy = _DEDUCT_YOY_RE.search(text[m.end():m.end() + 60])
+        if yoy:
+            rate = float(yoy.group(2)) / 100
+            if yoy.group(1) in ("下降", "减少"):
+                rate = -rate
+            if rate != -1:
+                derived["扣除非经常性损益的净利润_上期"] = current / (1 + rate)
+        break
+    return derived
+
+
 def _extract_meta(pages: list) -> dict:
     """提取公司名与报告期（年度报告 / 半年度报告 / 第X季度报告）。
 
@@ -801,6 +834,7 @@ def load_pdf(path: str) -> dict:
         "warnings": [],
         "traces": {"balance_sheet": [], "income": [], "cashflow": []},
         "stmt_starts": starts,
+        "derived": _extract_derived(pages),
     }
     if unit_info["scale"] != 1:
         result["warnings"].append(

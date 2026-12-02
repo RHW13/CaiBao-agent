@@ -64,6 +64,38 @@ def _hash_password(password: str, salt: str) -> str:
     ).hex()
 
 
+def _secret(name: str) -> str:
+    """读取 Streamlit Secrets（本地没有 secrets 文件时静默返回空串）。"""
+    try:
+        import streamlit as st
+
+        return str(st.secrets.get(name, "") or "")
+    except Exception:
+        return ""
+
+
+def has_accounts() -> bool:
+    """账号库是否已有账号；用于在登录页提示“尚无账号”而非笼统报密码错误。"""
+    return bool(_load(_accounts_path(), {}))
+
+
+def bootstrap_from_env() -> str:
+    """按环境变量 / Secrets 自动补建固定账号，返回新建的用户名或空串。
+
+    仅在账号不存在时创建，不覆盖已有密码。用于磁盘为临时的部署环境：
+    应用重启后账号文件丢失时，可凭 ``CB_BOOTSTRAP_USER`` /
+    ``CB_BOOTSTRAP_PASSWORD``（或同名 Secrets）恢复登录能力。
+    """
+    user = norm_username(os.environ.get("CB_BOOTSTRAP_USER") or _secret("CB_BOOTSTRAP_USER"))
+    password = os.environ.get("CB_BOOTSTRAP_PASSWORD") or _secret("CB_BOOTSTRAP_PASSWORD")
+    if not user or not password:
+        return ""
+    if user in _load(_accounts_path(), {}):
+        return ""
+    ok, _ = register(user, password)
+    return user if ok else ""
+
+
 def register(username: str, password: str):
     """注册账号，返回 (是否成功, 提示或令牌)。"""
     name = norm_username(username)

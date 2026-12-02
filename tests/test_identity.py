@@ -29,6 +29,32 @@ def test_register_login_logout_roundtrip():
     assert identity.user_from_token(token) is None
 
 
+def test_bootstrap_account_recovers_after_data_reset(monkeypatch):
+    """模拟临时磁盘重启：账号库为空时按配置自动补建，且不覆盖已有账号。"""
+    monkeypatch.setenv("CB_BOOTSTRAP_USER", "Owner")
+    monkeypatch.setenv("CB_BOOTSTRAP_PASSWORD", "secret1")
+
+    assert not identity.has_accounts()
+    assert identity.bootstrap_from_env() == "owner"
+    assert identity.has_accounts()
+    assert identity.login("owner", "secret1")[0]
+
+    # 再次启动不会重复创建，也不会改掉现有密码
+    assert identity.bootstrap_from_env() == ""
+    assert identity.login("owner", "secret1")[0]
+
+
+def test_bootstrap_ignores_missing_or_invalid_config(monkeypatch):
+    monkeypatch.delenv("CB_BOOTSTRAP_USER", raising=False)
+    monkeypatch.delenv("CB_BOOTSTRAP_PASSWORD", raising=False)
+    assert identity.bootstrap_from_env() == ""
+
+    monkeypatch.setenv("CB_BOOTSTRAP_USER", "weak")
+    monkeypatch.setenv("CB_BOOTSTRAP_PASSWORD", "123")   # 少于 6 位
+    assert identity.bootstrap_from_env() == ""
+    assert not identity.has_accounts()
+
+
 def test_register_rejects_duplicate_and_weak_password():
     assert identity.register("bob", "abcdef")[0]
     assert not identity.register("BOB", "abcdef")[0]      # 大小写归一后视为同一账号

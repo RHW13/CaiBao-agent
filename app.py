@@ -50,7 +50,10 @@ try:
         clear_token=st.session_state.pop("_clear_token", False),
     ) or {}
     _device_id = str(_ident.get("device_id") or "").strip()
-    _token = str(_ident.get("token") or "").strip()
+    # 组件回传可能晚于登录动作一拍：优先组件令牌，其次用本次会话刚签发的令牌，
+    # 避免“登录成功却被下一次 rerun 当成未登录”的情况。
+    _token = (str(_ident.get("token") or "").strip()
+              or str(st.session_state.get("auth_token") or "").strip())
     _auth_user = identity.user_from_token(_token)
 except Exception:                    # 组件不可用：按匿名访问继续运行
     st.session_state["_identity_degraded"] = True
@@ -61,6 +64,15 @@ if _auth_user:
 else:
     st.session_state.pop("auth_user", None)
     st.session_state.pop("auth_token", None)
+
+# 固定账号自动补建：Streamlit Community Cloud 等临时磁盘环境重启后会丢失
+# accounts.json，配置了 CB_BOOTSTRAP_USER / CB_BOOTSTRAP_PASSWORD 时可自动恢复。
+if not st.session_state.get("_bootstrap_checked"):
+    try:
+        identity.bootstrap_from_env()
+    except Exception:                # 配置缺失或数据目录不可写时不影响匿名使用
+        pass
+    st.session_state["_bootstrap_checked"] = True
 
 # 未登录（匿名）可完整使用分析功能，但不产生、也不展示任何历史记录
 LOGGED_IN = bool(_auth_user)
@@ -391,16 +403,23 @@ def sidebar_identity() -> None:
             return
 
         tab_login, tab_reg = st.tabs(["登录", "注册"])
-        with tab_login, st.form("login_form"):
-            lu = st.text_input("用户名", key="login_user")
-            lp = st.text_input("密码", type="password", key="login_pwd")
-            if st.form_submit_button("登录", width="stretch"):
-                ok, res = identity.login(lu, lp)
-                if ok:
-                    st.session_state["_issue_token"] = res
-                    st.rerun()
-                else:
-                    st.error(res)
+        with tab_login:
+            if not identity.has_accounts():
+                st.caption("当前服务器还没有任何账号，请先到「注册」页创建。"
+                           "若刚注册过仍提示密码错误，说明数据目录已被重置。")
+            with st.form("login_form"):
+                lu = st.text_input("用户名", key="login_user")
+                lp = st.text_input("密码", type="password", key="login_pwd")
+                if st.form_submit_button("登录", width="stretch"):
+                    ok, res = identity.login(lu, lp)
+                    if ok:
+                        # 立即写入会话：组件回传令牌存在延迟，不能等下一拍才生效
+                        st.session_state["_issue_token"] = res
+                        st.session_state["auth_user"] = identity.norm_username(lu)
+                        st.session_state["auth_token"] = res
+                        st.rerun()
+                    else:
+                        st.error(res)
         with tab_reg, st.form("register_form"):
             ru = st.text_input("用户名", key="reg_user", help="字母、数字、下划线、点、短横线、@ 或中文")
             rp = st.text_input("密码（至少 6 位）", type="password", key="reg_pwd")
@@ -1199,7 +1218,8 @@ with tab10:
                 with st.expander(f"{label}第 {citation['page']} 页"):
                     st.code(citation["snippet"], language=None)
 
-    _examples = ("营业收入是多少？", "ROE 是多少？", "净利润变化的原因？")
+    _examples = ("营业收入是多少？", "ROE 是多少？", "经营现金流和扣非净利润的比值是多少？",
+                 "审计意见是什么？", "分红方案是怎样的？")
     if not st.session_state.get("chat"):
         cols = st.columns(len(_examples))
         for i, ex in enumerate(_examples):
@@ -1207,7 +1227,7 @@ with tab10:
                 st.session_state["_qa_prompt"] = ex
 
     typed = st.chat_input(
-        "例如：2025年营业收入是多少？ROE是多少？净利润下降的原因？"
+        "例如：营业收入是多少？扣非净利润同比？审计意见是什么？分红方案？"
     )
     if typed:
         st.session_state["_qa_prompt"] = typed

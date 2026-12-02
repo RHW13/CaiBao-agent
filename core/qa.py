@@ -14,6 +14,7 @@ from collections import OrderedDict
 from . import config
 from .attribution import dupont_attribution, gross_margin_breakdown, mdna_evidence
 from .evidence import indicator_evidence
+from . import disclosure
 from .notes_scan import build_notes, pages_fingerprint
 from .pdf_index import build_index
 from .ratios import build_data, compute_ratios
@@ -38,11 +39,16 @@ _RATIO_ALIASES = {
 
 _ACCOUNT_ALIASES = {
     "营收": "营业收入", "收入": "营业收入", "净利": "净利润", "利润": "净利润",
+    "扣非净利润": "扣除非经常性损益的净利润",
+    "扣非": "扣除非经常性损益的净利润",
     "经营现金流": "经营活动产生的现金流量净额",
+    "经营现金流净额": "经营活动产生的现金流量净额",
+    "经营活动现金流量净额": "经营活动产生的现金流量净额",
     "现金流净额": "经营活动产生的现金流量净额",
     "总资产": "资产总计", "净资产": "所有者权益合计", "负债": "负债合计",
     "货币资金": "货币资金", "应收账款": "应收账款", "存货": "存货",
-    "合同负债": "合同负债", "研发费用": "研发费用", "销售费用": "销售费用",
+    "合同负债": "合同负债", "研发费用": "研发费用", "研发投入": "研发费用",
+    "销售费用": "销售费用",
     "管理费用": "管理费用", "财务费用": "财务费用", "股本": "股本",
 }
 
@@ -292,6 +298,11 @@ def _answer_account(name: str, question: str, data: dict, index,
             parts.append(f"上期 {previous:,.2f} 元")
         if growth is not None:
             parts.append(f"同比 {growth:+.2%}")
+        if name == "净利润":
+            parent = data.get("归母净利润")
+            if parent is not None and abs(parent - current) > 1:
+                parts.append(f"其中归母净利润 {parent:,.2f} 元，"
+                             f"与净利润差额 {current - parent:,.2f} 元")
         if period == "trend":
             parts.append("当前仅解析两期，无法给出连续多年趋势")
         if previous is None and "同比" in question:
@@ -306,6 +317,12 @@ def _answer_account(name: str, question: str, data: dict, index,
         citations.append({"page": entry["page"], "snippet": entry["text"]})
         if len(citations) >= 3:
             break
+    if not citations:
+        page = (data.get("_derived_pages") or {}).get(name)
+        if page:
+            text = next((p.get("text", "") for p in getattr(index, "pages", [])
+                         if p.get("page") == page), "")
+            citations.append({"page": page, "snippet": text[:200]})
     answer = "；".join(parts) + "。"
     if citations:
         answer += "来源 " + "、".join(f"[第{c['page']}页]" for c in citations) + "。"
@@ -702,6 +719,154 @@ def _refuse_offtopic() -> dict:
             "citations": [], "confidence": 0.0, "basis": "问题与财报无关"}
 
 
+def _growth_of(data: dict, name: str):
+    current, previous = data.get(name), data.get(name + "_上期")
+    if current is None or previous in (None, 0):
+        return None
+    return (current - previous) / abs(previous)
+
+
+_GROWTH_ENTITIES = ("应收账款", "存货", "营业收入", "营业成本", "净利润", "资产总计", "商誉")
+
+
+def _excerpt_answer(title: str, page: int, snippet: str, basis: str = "原文摘录") -> dict:
+    text = snippet.replace("\n", " ").strip()
+    return {"route": "disclosure",
+            "answer": f"{title}（第 {page} 页原文）：{text}",
+            "citations": [{"page": page, "snippet": snippet}],
+            "confidence": 0.8, "basis": basis}
+
+
+def _disclosure_answer(q: str, pdf_data: dict, data: dict, index):
+    """非三表披露：审计意见、分红、股东、业务结构、担保诉讼。未命中返回 None。"""
+    if "审计意见" in q:
+        info = disclosure.audit_opinion(pdf_data)
+        if info:
+            return {"route": "disclosure",
+                    "answer": f"本期审计意见为「{info['kind']}」。",
+                    "citations": [{"page": info["page"], "snippet": info["snippet"]}],
+                    "confidence": 1.0, "basis": "原文抽取"}
+
+    if any(k in q for k in ("分红", "股利", "派息", "股息", "利润分配")):
+        info = disclosure.dividend_plan(pdf_data, data)
+        if info:
+            answer = (f"分红方案：每 10 股派发现金红利 {info['per_ten']:.2f} 元（含税），"
+                      f"折合每股 {info['dps']:.4f} 元。")
+            if info["payout"] is not None:
+                answer += f"按归母净利润与股本测算，股利支付率约 {info['payout']:.2%}。"
+            if "股息率" in q:
+                answer += "股息率＝每股股利 ÷ 当前股价，需先补充股价后计算。"
+            return {"route": "disclosure", "answer": answer,
+                    "citations": [{"page": info["page"], "snippet": info["snippet"]}],
+                    "confidence": 1.0, "basis": "原文抽取"}
+
+    if any(k in q for k in ("前十大股东", "前十名股东", "股东结构",
+                            "机构持仓", "股权质押", "质押")):
+        info = disclosure.shareholders(pdf_data)
+        if info:
+            return _excerpt_answer("股东与质押情况", info["page"], info["snippet"])
+        if "质押" in q:
+            return _refuse(q, "年报未检索到股权质押披露，可能为未发生或未列示")
+
+    if any(k in q for k in ("分业务", "分产品", "分地区", "收入结构", "业务结构")):
+        info = disclosure.business_structure(pdf_data)
+        if info:
+            return _excerpt_answer("分业务/分地区收入结构", info["page"], info["snippet"])
+
+    kinds = [k for k in ("担保", "诉讼", "关联交易") if k in q]
+    if kinds:
+        lines, citations = [], []
+        for kind in kinds:
+            note = disclosure.risk_note(pdf_data, kind)
+            if not note:
+                lines.append(f"{kind}：年报未检索到相关披露")
+                continue
+            if note["not_applicable"]:
+                lines.append(f"{kind}：年报该章节披露为「不适用」，未披露相关重大事项")
+            else:
+                lines.append(f"{kind}：{note['snippet'].replace(chr(10), ' ')[:220]}")
+            citations.append({"page": note["page"], "snippet": note["snippet"]})
+        if citations:
+            return {"route": "disclosure", "answer": "；".join(lines) + "。",
+                    "citations": citations, "confidence": 0.8, "basis": "原文摘录"}
+    return None
+
+
+def _compound_answer(q: str, pdf_data: dict, data: dict, index):
+    """复合意图拆解：比值/占比、增速比较、有息负债与货币资金。未命中返回 None。"""
+    # 1) 有息负债 vs 货币资金
+    if "有息负债" in q and "货币资金" in q:
+        keys = ("短期借款", "长期借款", "应付债券", "一年内到期的非流动负债", "租赁负债")
+        parts = {k: data.get(k) for k in keys if data.get(k) is not None}
+        cash = data.get("货币资金")
+        if not parts and cash is None:
+            return _refuse(q, "未提取到有息负债与货币资金科目")
+        debt = sum(v for v in parts.values() if v)
+        detail = "、".join(f"{k} {v:,.2f} 元" for k, v in parts.items()) or "无明细科目"
+        lines = [f"有息负债合计 {debt:,.2f} 元（{detail}）"]
+        if cash is not None:
+            lines.append(f"货币资金 {cash:,.2f} 元")
+            if debt == 0:
+                lines.append("报表未列示有息负债，短期偿债压力主要看经营性负债")
+            elif cash >= debt:
+                lines.append("货币资金可覆盖全部有息负债，短期偿债压力可控")
+            else:
+                lines.append(f"货币资金不足以覆盖有息负债，缺口 {debt - cash:,.2f} 元")
+        citations = _citations_for(index, ["货币资金", *parts])
+        answer = "；".join(lines) + "。"
+        if citations:
+            answer += "来源 " + "、".join(f"[第{c['page']}页]" for c in citations) + "。"
+        return {"route": "account", "answer": answer, "citations": citations,
+                "confidence": 1.0, "basis": "确定性计算"}
+
+    # 2) A ÷ B / A 占 B 的比例
+    m = re.search(r"(.{2,20}?)(?:和|与|跟|÷|/)(.{2,20}?)(?:的)?(?:比值|比例|之比|倍数)", q)
+    mode = "ratio"
+    if not m:
+        m = re.search(r"(.{2,20}?)占(.{2,20}?)(?:的)?(?:比例|比重|占比)", q)
+        mode = "share"
+    if m:
+        num = _match_account(m.group(1), data)
+        den = _match_account(m.group(2), data)
+        if num and den and num != den:
+            nv, dv = data.get(num), data.get(den)
+            if nv is None or dv is None:
+                lack = num if nv is None else den
+                return _refuse(q, f"{lack}未提取到，无法计算与 {num if lack == den else den} 的比值")
+            if dv == 0:
+                return _clarify(f"{den}为 0，无法计算比值。")
+            val = nv / dv
+            shown = f"{val * 100:.2f}%" if mode == "share" else f"{val:.2f} 倍"
+            answer = (f"{num} ÷ {den} = {shown}。"
+                      f"{num} {nv:,.2f} 元；{den} {dv:,.2f} 元。")
+            citations = _citations_for(index, [num, den])
+            if citations:
+                answer += "来源 " + "、".join(f"[第{c['page']}页]" for c in citations) + "。"
+            return {"route": "account", "answer": answer, "citations": citations,
+                    "confidence": 1.0, "basis": "确定性计算"}
+
+    # 3) A 增速是否高于 B 增速
+    if ("增速" in q or "增长率" in q) and any(w in q for w in ("高于", "超过", "快于", "大于")):
+        found = [e for e in _GROWTH_ENTITIES if e in q or (e == "营业收入" and "营收" in q)]
+        found = sorted(dict.fromkeys(found), key=q.find)
+        if len(found) >= 2:
+            first, second = found[0], found[1]
+            g1, g2 = _growth_of(data, first), _growth_of(data, second)
+            if g1 is None or g2 is None:
+                lack = first if g1 is None else second
+                return _clarify(f"{lack} 缺少上期数据，无法比较增速。")
+            text = (f"{'是' if g1 > g2 else '否'}。{first}增速 {g1:+.2%}，"
+                    f"{second}增速 {g2:+.2%}，相差 {(g1 - g2) * 100:+.2f} 个百分点。")
+            if first in ("应收账款", "存货") and g1 > g2:
+                text += "提示：该项增速快于营收，需关注周转效率与减值风险。"
+            citations = _citations_for(index, [first, second])
+            if citations:
+                text += "来源 " + "、".join(f"[第{c['page']}页]" for c in citations) + "。"
+            return {"route": "account", "answer": text, "citations": citations,
+                    "confidence": 1.0, "basis": "确定性计算"}
+    return None
+
+
 # ---------------- 多轮指代 ----------------
 
 
@@ -746,6 +911,23 @@ def answer(question: str, pdf_data: dict, index=None, use_llm: bool = True,
 
     if not (pdf_data.get("pages") or []):
         return _refuse(question, "未解析到可检索内容，请换用文字版年报后重试")
+
+    flat = _flat_data(pdf_data)
+    # 科目缺失守卫：问到的主体未提取时明确拒答，不用相近科目替代
+    if "商誉" in q and flat.get("商誉") is None:
+        return _refuse(question, "本期报表未提取到「商誉」科目，无法计算商誉占比；"
+                                 "不会用净资产等相近科目代替")
+    if ("扣非" in q or "扣除非经常性损益" in q) \
+            and flat.get("扣除非经常性损益的净利润") is None:
+        return _refuse(question, "本期未提取到「扣除非经常性损益的净利润」，不能用净利润代替")
+
+    compound = _compound_answer(q, pdf_data, flat, index)
+    if compound:
+        return compound
+
+    disclosured = _disclosure_answer(q, pdf_data, flat, index)
+    if disclosured:
+        return disclosured
 
     if any(h in q for h in _COMPARE_HINTS):
         if peers:
