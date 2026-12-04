@@ -2,6 +2,7 @@
 
 链路：上传年报/半年报/季报 → 解析三表 → 36 比率 → 杜邦 → 风险 → 拐点 → 问答 → 投研底稿。
 """
+import base64
 import os
 import tempfile
 from datetime import datetime
@@ -28,6 +29,7 @@ from core.attribution import dupont_attribution, gross_margin_breakdown, mdna_ev
 from core.forecast import forecast, dcf
 from core.qa import answer as qa_answer, llm_stream, validate_answer
 from core.draft import CHAPTERS, assemble, to_docx, to_markdown, to_pdf, tables_to_pdf
+from core.report import build_report, render_pdf
 from core.config import get_llm_client
 import ui_theme as ui
 import qa_widget_component as qa_widget
@@ -212,6 +214,67 @@ def memo(key: str, factory):
                 store.pop(old, None)
         store[key] = factory()
     return store[key]
+
+
+def make_research_report(draft: dict, pdf_data: dict, extra: dict, allow_ai: bool) -> dict:
+    """生成报告并缓存 PDF 字节；预览与下载复用同一份字节。"""
+    inputs = {"price": (extra or {}).get("每股市价"),
+              "dividend": (extra or {}).get("每股股利")}
+    inputs.update(st.session_state.get("report_inputs") or {})
+    report = build_report(
+        draft, pdf_data, inputs=inputs, allow_llm=allow_ai,
+        skipped=st.session_state.get("report_skipped") or [],
+    )
+    st.session_state["report"] = report
+    st.session_state["report_pdf"] = render_pdf(report)
+    return report
+
+
+def pdf_preview(pdf_bytes: bytes, height: int = 760) -> None:
+    """PDF 预览：优先 st.pdf，组件不可用时回退浏览器原生 iframe（同一份字节）。"""
+    try:
+        st.pdf(pdf_bytes, height=height)
+        return
+    except Exception:
+        pass
+    payload = base64.b64encode(pdf_bytes).decode()
+    st.iframe(f"data:application/pdf;base64,{payload}", height=height)
+
+
+@st.dialog("补充投研报告数据")
+def report_fill_dialog(missing: list) -> None:
+    """非阻塞补充：报告已按「数据暂缺」生成，这里仅用于可选优化。"""
+    values = {}
+    for item in missing:
+        key = item["key"]
+        if key == "price":
+            values[key] = st.number_input("每股市价（元）", min_value=0.0, value=0.0,
+                                          step=0.1, key=f"rp_{key}")
+        elif key == "dividend":
+            values[key] = st.number_input("每股股利（元）", min_value=0.0, value=0.0,
+                                          step=0.01, key=f"rp_{key}")
+        else:
+            values[key] = st.text_input(item["label"], key=f"rp_{key}")
+    c1, c2 = st.columns(2)
+    if c1.button("保存并重新生成", type="primary", use_container_width=True):
+        store = st.session_state.setdefault("report_inputs", {})
+        skipped = set(st.session_state.get("report_skipped") or [])
+        for key, value in values.items():
+            if key in ("price", "dividend"):
+                if value and float(value) > 0:
+                    store[key] = float(value)
+                    skipped.discard(key)
+            elif str(value).strip():
+                store[key] = str(value).strip()
+                skipped.discard(key)
+        st.session_state["report_skipped"] = sorted(skipped)
+        st.session_state["_report_rebuild"] = True
+        st.rerun()
+    if c2.button("跳过，标注数据暂缺", use_container_width=True):
+        skipped = set(st.session_state.get("report_skipped") or [])
+        skipped.update(item["key"] for item in missing)
+        st.session_state["report_skipped"] = sorted(skipped)
+        st.rerun()
 
 
 def table_export_panel(prefix: str, page_name: str, tables: list, meta: dict) -> None:
@@ -649,8 +712,9 @@ if source.size > MAX_MB * 1024 * 1024:
 
 file_key = f"{source.name}|{source.size}"
 if st.session_state.get("draft_key") != file_key:
-    st.session_state.pop("draft", None)
-    st.session_state.pop("bench_results", None)
+    for _k in ("draft", "bench_results", "report", "report_pdf",
+               "report_inputs", "report_skipped"):
+        st.session_state.pop(_k, None)
     st.session_state["draft_key"] = file_key
 try:
     with st.spinner("解析财报…"):
@@ -1337,6 +1401,9 @@ with tab11:
                 data, results=bench_data, extra=extra, index=index,
                 use_llm=use_llm_draft, caliber=caliber_map,
             )
+            # 底稿已更新，旧报告失效
+            st.session_state.pop("report", None)
+            st.session_state.pop("report_pdf", None)
 
     draft = st.session_state.get("draft")
     if draft is None:
@@ -1356,3 +1423,44 @@ with tab11:
             )
         except RuntimeError as e:
             d2.info(str(e))
+
+        # ---------------- 投研报告（PDF） ----------------
+        st.divider()
+        st.subheader("投研报告（PDF）")
+        st.caption("基于当前底稿自动生成，数据与底稿一一对应；预览与下载为同一份 PDF。")
+        allow_ai = st.toggle(
+            "允许 AI 补充行业背景", value=get_llm_client() is not None, key="report_ai",
+            help="AI 内容会单独标注「未经年报验证」，与年报原文引用分区展示。",
+        )
+        if st.button("生成投研报告", type="primary", key="report_gen"):
+            with st.spinner("生成报告…"):
+                try:
+                    make_research_report(draft, data, extra, allow_ai)
+                except Exception as e:  # 导出链路兜底，避免页面整体报错
+                    st.error(f"报告生成失败：{e}")
+
+        if st.session_state.pop("_report_rebuild", False):
+            with st.spinner("重新生成报告…"):
+                try:
+                    make_research_report(draft, data, extra, allow_ai)
+                except Exception as e:
+                    st.error(f"报告生成失败：{e}")
+
+        report = st.session_state.get("report")
+        pdf_bytes = st.session_state.get("report_pdf")
+        if pdf_bytes:
+            pdf_preview(pdf_bytes)
+            st.download_button(
+                "下载投研报告 PDF", pdf_bytes,
+                file_name=f"{meta.get('company') or '公司'}_投研报告.pdf",
+                mime="application/pdf",
+            )
+            if report:
+                skipped = set(report.get("skipped") or [])
+                pending = [m for m in report.get("missing") or [] if m["key"] not in skipped]
+                gaps = "、".join(m["label"] for m in report.get("missing") or [])
+                if gaps:
+                    st.caption(f"报告中标为「数据暂缺」的字段：{gaps}")
+                if pending and st.button(
+                        f"补充缺失数据（{len(pending)} 项）", key="report_fill"):
+                    report_fill_dialog(pending)

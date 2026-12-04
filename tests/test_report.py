@@ -1,0 +1,127 @@
+"""投研报告：字段推导与校验、三档评级、组装、PDF 导出与缺失标注。"""
+import io
+
+import pdfplumber
+import pytest
+
+from core import report as rp
+from core.draft import assemble
+from core.report import (
+    audit_fields, build_report, derive_metrics, infer_industry, rating, render_pdf,
+)
+
+
+@pytest.fixture(scope="module")
+def draft(pdf_data, index):
+    return assemble(pdf_data, index=index, use_llm=False)
+
+
+def test_complete_inputs(draft, pdf_data):
+    rep = build_report(draft, pdf_data, inputs={
+        "industry": "电力电子设备", "price": 30.0, "dividend": 0.5})
+    assert rep["missing"] == []
+    assert rep["industry"]["name"] == "电力电子设备"
+    assert rep["rating"]["level"] in ("增持", "中性", "谨慎")
+    assert rep["rating"]["note"] == ""
+
+
+def test_partial_missing_keeps_flow(draft, pdf_data):
+    rep = build_report(draft, pdf_data, inputs={})
+    keys = [m["key"] for m in rep["missing"]]
+    assert "price" in keys
+    assert rep["rating"]["note"] == "（未含估值）"
+    blob = render_pdf(rep)
+    assert blob[:4] == b"%PDF"
+    text = "\n".join(p.extract_text() or "" for p in pdfplumber.open(io.BytesIO(blob)).pages)
+    assert "数据暂缺" in text
+
+
+def test_all_missing_does_not_crash():
+    rep = build_report({"公司概览": {}, "财务体检": {}}, {"pages": []}, inputs={})
+    keys = {m["key"] for m in rep["missing"]}
+    assert {"company", "industry", "price", "dividend"} <= keys
+    assert rep["rating"]["level"] == "谨慎"
+    assert render_pdf(rep)[:4] == b"%PDF"
+
+
+@pytest.mark.parametrize("total,risks,dcf,price,expect", [
+    (75, [], {"ok": True, "applicable": True, "per_share": 30}, 20, "增持"),
+    (60, [], {"ok": False}, None, "中性"),
+    (30, [], {"ok": False}, None, "谨慎"),
+    (80, [{"等级": "高危", "类型": "审计意见"}, {"等级": "高危", "类型": "商誉"}],
+     {"ok": True, "applicable": True, "per_share": 30}, 20, "谨慎"),
+])
+def test_rating_rules(total, risks, dcf, price, expect):
+    draft = {"财务体检": {"总分": total, "等级": "—", "五维": {}, "五维明细": []},
+             "风险清单": risks, "估值": {"DCF": dcf}}
+    out = rating(draft, {}, price)
+    assert out["level"] == expect
+
+
+def test_derive_metrics_with_price():
+    draft = {"衍生指标": {"总股本": 1e8, "每股收益": 0.5, "每股净资产": 5.0}}
+    out = derive_metrics(draft, {"price": 10.0, "dividend": 0.5})
+    assert out["市值"] == pytest.approx(1e9)
+    assert out["市盈率"] == pytest.approx(20.0)
+    assert out["市净率"] == pytest.approx(2.0)
+    assert out["股息率"] == pytest.approx(0.05)
+    assert out["股利支付率"] == pytest.approx(1.0)
+
+
+def test_infer_industry_from_text():
+    data = {"pages": [{"text": "所属行业：计算机、通信和其他电子设备制造业 变更"}]}
+    name = infer_industry(data)
+    assert "制造业" in name
+    assert name != "数据暂缺"
+
+
+def test_infer_industry_rejects_noise():
+    data = {"pages": [{"text": "所属行业情况1、行业的发展阶段、基本特点、主要经营模式"}]}
+    assert infer_industry(data) == ""
+
+
+def test_audit_fields_derives_price_from_market_cap():
+    draft = {"公司概览": {"公司": "测试公司"},
+             "衍生指标": {"总股本": 1e8, "市值": 1e9},
+             "行业与经营": {"行业": "测试行业"}}
+    audit = audit_fields(draft, inputs={"dividend": 0.2})
+    assert audit["missing"] == []
+    assert audit["filled"]["price"] == pytest.approx(10.0)
+
+
+def test_report_numbers_traceable(draft, pdf_data):
+    rep = build_report(draft, pdf_data, inputs={"industry": "电力电子设备"})
+    metrics = dict(rep["cover_metrics"])
+    revenue = draft["核心指标"]["营业收入"]
+    assert f"{revenue / 1e8:,.2f} 亿元" == metrics["营业收入"]
+
+
+def test_ai_industry_note_is_labeled(draft, pdf_data, monkeypatch):
+    class FakeCompletions:
+        def create(self, **kwargs):
+            class Msg:
+                content = "行业需求保持增长，竞争格局稳定。"
+            class Choice:
+                message = Msg()
+            class Resp:
+                choices = [Choice()]
+            return Resp()
+
+    class FakeChat:
+        completions = FakeCompletions()
+
+    class FakeClient:
+        chat = FakeChat()
+
+    monkeypatch.setattr(rp.config, "get_llm_client", lambda: FakeClient())
+    monkeypatch.setattr(rp.config, "get_llm_model", lambda: "deepseek-chat")
+    rep = build_report(draft, pdf_data,
+                       inputs={"industry": "电力电子设备"}, allow_llm=True)
+    assert rep["industry"]["ai_note"]
+    assert "未经年报验证" in rep["industry"]["ai_note"]["label"]
+
+
+def test_pdf_page_count(draft, pdf_data):
+    rep = build_report(draft, pdf_data, inputs={"industry": "电力电子设备", "price": 30.0})
+    doc = pdfplumber.open(io.BytesIO(render_pdf(rep)))
+    assert len(doc.pages) >= 5

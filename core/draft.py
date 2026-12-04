@@ -12,7 +12,7 @@ from xml.sax.saxutils import escape
 import pandas as pd
 
 from . import config
-from .attribution import dupont_attribution, gross_margin_breakdown
+from .attribution import dupont_attribution, gross_margin_breakdown, mdna_evidence
 from .benchmark import compare
 from .forecast import dcf, forecast
 from .ratios import build_data, compute_ratios
@@ -21,6 +21,10 @@ from .scores import altman_z, f_score, five_dimension_scores, grade
 from .trend import trend_panel
 
 CHAPTERS = ["公司概览", "财务体检", "风险清单", "拐点信号", "结论", "跟踪清单"]
+
+# 投研报告使用的行业/主营检索词（仅用于底稿预取原文，不改变既有章节）
+INDUSTRY_KEYWORDS = ["行业", "市场竞争", "产业链", "政策", "市场规模"]
+MAIN_KEYWORDS = ["主营业务", "经营情况", "主要产品", "经营模式"]
 
 _SYS_PROMPT = (
     "你是投研底稿撰写助手。只能使用给定事实中的数据，不得引入外部知识，不得自行计算新数字。\n"
@@ -85,7 +89,44 @@ def assemble(data: dict, results: dict = None, extra: dict = None, index=None,
     }
     draft["结论"] = conclusion_bullets(draft, use_llm=use_llm)
     draft["跟踪清单"] = _tracking(draft, data_map)
+    # 投研报告所需：核心指标与可推导指标（保证报告数据全部可在底稿中回溯）
+    draft["核心指标"] = {
+        "营业收入": data_map.get("营业收入"),
+        "净利润": data_map.get("净利润"),
+        "归母净利润": (data_map.get("归属于母公司股东的净利润")
+                   or data_map.get("归属于母公司所有者的净利润")
+                   or data_map.get("归母净利润")),
+        "经营活动现金流": data_map.get("经营活动产生的现金流量净额"),
+    }
+    draft["衍生指标"] = _derived_metrics(data_map, extra or {})
+    draft["行业与经营"] = {
+        "行业": "",  # 由报告阶段从年报文本回填，底稿阶段留空
+        "行业摘录": mdna_evidence(data, INDUSTRY_KEYWORDS, limit=4),
+        "主营摘录": mdna_evidence(data, MAIN_KEYWORDS, limit=3),
+    }
     return draft
+
+
+def _derived_metrics(data_map: dict, extra: dict) -> dict:
+    """从底稿数值推导每股/估值指标，供投研报告引用；无输入时对应项为 None。"""
+    shares = data_map.get("股本")
+    profit = data_map.get("净利润")
+    equity = data_map.get("所有者权益合计")
+    price = extra.get("每股市价")
+    debt_keys = ("短期借款", "长期借款", "应付债券", "租赁负债")
+    debts = [data_map.get(k) for k in debt_keys if data_map.get(k) is not None]
+    market_cap = price * shares if price and shares else None
+    eps = profit / shares if profit is not None and shares else None
+    bps = equity / shares if equity is not None and shares else None
+    return {
+        "每股收益": eps,
+        "每股净资产": bps,
+        "总股本": shares,
+        "市值": market_cap,
+        "市盈率": market_cap / profit if market_cap and profit else None,
+        "市净率": market_cap / equity if market_cap and equity else None,
+        "有息负债": sum(debts) if debts else None,
+    }
 
 
 def _facts(draft: dict) -> str:
