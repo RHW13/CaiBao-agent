@@ -7,7 +7,8 @@ import pytest
 from core import report as rp
 from core.draft import assemble
 from core.report import (
-    audit_fields, build_report, derive_metrics, infer_industry, rating, render_pdf,
+    _fmt_value, audit_fields, build_report, derive_metrics, infer_industry,
+    rating, render_pdf,
 )
 
 
@@ -125,3 +126,28 @@ def test_pdf_page_count(draft, pdf_data):
     rep = build_report(draft, pdf_data, inputs={"industry": "电力电子设备", "price": 30.0})
     doc = pdfplumber.open(io.BytesIO(render_pdf(rep)))
     assert len(doc.pages) >= 5
+
+
+@pytest.mark.parametrize("value,unit,expect", [
+    (12.3456, "%", "12.35%"),
+    (1.23456, "亿元", "1.23"),
+    (3.14159, "倍", "3.14"),
+    (2.5678, "元/股", "2.57"),
+    (45.67, "天", "45.7"),
+    (1234.5678, "元", "1,234.57"),
+    (None, "%", "数据暂缺"),
+])
+def test_fmt_value_precision(value, unit, expect):
+    assert _fmt_value(value, unit) == expect
+
+
+def test_appendix_numbers_are_rounded(draft, pdf_data):
+    import re
+
+    rep = build_report(draft, pdf_data,
+                       inputs={"industry": "电力电子设备", "price": 30.0})
+    tables = [b["df"] for b in rep["sections"][-1]["blocks"] if b["type"] == "table"]
+    ratios = tables[0]
+    for value in ratios["数值"].astype(str):
+        # 比率/金额/倍数统一 2 位；天数类指标保留 1 位
+        assert re.fullmatch(r"-?[\d,]+\.\d{1,2}%?|数据暂缺", value), value

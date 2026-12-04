@@ -19,6 +19,15 @@ from .ratios import build_data
 from .risk_summary import score_paths, top_dims
 
 FONT = "STSong-Light"
+# 投研报告视觉规范：深海军蓝主色 + 单一强调蓝 + 语义色，避免多色竞争
+NAVY = "#12345E"
+BLUE = "#2F6FB2"
+INK = "#1F2A37"
+MUTED = "#5F7183"
+LINE = "#D8E0E8"
+TINT = "#F4F7FA"
+RATING_COLORS = {"增持": "#1E7A4B", "中性": "#A6761D", "谨慎": "#B03A2E"}
+
 REQUIRED_FIELDS = {
     "company": "公司简称",
     "industry": "所属行业",
@@ -65,6 +74,25 @@ def _ratio_text(v, unit):
     if unit == "元/股":
         return f"{v:.4f} 元/股"
     return f"{v:.2f} {unit}".strip()
+
+
+def _fmt_value(v, unit: str = "") -> str:
+    """按数据类型统一精度：比率 2 位、金额 2 位、倍数 2 位、每股 2 位、天数 1 位。"""
+    if v is None or (isinstance(v, float) and pd.isna(v)):
+        return "数据暂缺"
+    try:
+        x = float(v)
+    except (TypeError, ValueError):
+        return str(v)
+    if unit == "%":
+        return f"{x:.2f}%"
+    if unit in ("亿元", "元"):
+        return f"{x:,.2f}"
+    if unit in ("倍", "元/股"):
+        return f"{x:.2f}"
+    if unit == "天":
+        return f"{x:.1f}"
+    return f"{x:,.2f}"
 
 
 # ---------------- 字段推断与校验 ----------------
@@ -335,8 +363,15 @@ def build_report(draft: dict, pdf_data: dict, inputs: dict = None,
     else:
         blocks.append({"type": "note", "text": "行业章节原文：数据暂缺。"})
     if isinstance(industry["peer"], pd.DataFrame) and not industry["peer"].empty:
-        peer = industry["peer"].head(12).reset_index()
+        peer = industry["peer"].head(10).reset_index()
         peer.columns = [str(c) for c in peer.columns]
+        if len(peer.columns) > 7:  # 控制版面宽度，避免跨设备缩放后无法阅读
+            peer = peer.iloc[:, :7]
+            blocks.append({"type": "note",
+                           "text": "同行公司较多，仅展示前 5 家对标结果。"})
+        for col in peer.columns[1:]:
+            peer[col] = peer[col].map(
+                lambda x: "—" if x is None or pd.isna(x) else _fmt_value(x))
         blocks.append({"type": "para", "text": "同行对标（与已上传同行公司比较）："})
         blocks.append({"type": "table", "df": peer})
     if industry["ai_note"]:
@@ -351,8 +386,7 @@ def build_report(draft: dict, pdf_data: dict, inputs: dict = None,
         if name not in present:
             continue
         v, unit = _ratio_lookup(ratios, name)
-        digits = 4 if unit in ("倍", "%", "元/股") else 2
-        key_rows.append({"指标": name, "数值": _num(v, digits), "单位": unit})
+        key_rows.append({"指标": name, "数值": _fmt_value(v, unit), "单位": unit})
     if not key_rows:
         key_rows = [{"指标": "核心比率", "数值": "数据暂缺", "单位": ""}]
     blocks = [{"type": "table", "df": pd.DataFrame(key_rows)}]
@@ -461,7 +495,11 @@ def build_report(draft: dict, pdf_data: dict, inputs: dict = None,
     # 附录
     blocks = []
     if not ratios.empty:
-        blocks.append({"type": "table", "df": ratios[["指标", "数值", "单位", "备注"]]})
+        view = ratios[["指标", "数值", "单位", "备注"]].copy()
+        view["数值"] = [_fmt_value(v, u)
+                       for v, u in zip(view["数值"], view["单位"])]
+        view["备注"] = view["备注"].map(lambda x: "" if x is None or pd.isna(x) else str(x))
+        blocks.append({"type": "table", "df": view})
     if detail:
         blocks.append({"type": "table", "df": pd.DataFrame(detail)})
     gaps = [f"{m['label']}（未提供）" for m in audit["missing"]]
@@ -514,7 +552,10 @@ def _five_dim_chart(dims: dict):
     chart.barLabels.fontName = FONT
     chart.barLabels.fontSize = 7
     chart.barLabels.nudge = 8
-    chart.bars[0].fillColor = colors.HexColor("#3B6EA5")
+    chart.bars[0].fillColor = colors.HexColor(BLUE)
+    chart.valueAxis.visibleGrid = True
+    chart.valueAxis.gridStrokeColor = colors.HexColor(LINE)
+    chart.valueAxis.gridStrokeWidth = 0.4
     drawing.add(chart)
     return drawing
 
@@ -537,9 +578,9 @@ def _forecast_chart(rows: pd.DataFrame):
             names.append(col)
     if not series:
         return None
-    drawing = Drawing(460, 170)
+    drawing = Drawing(460, 185)
     chart = VerticalBarChart()
-    chart.x, chart.y, chart.width, chart.height = 45, 30, 380, 120
+    chart.x, chart.y, chart.width, chart.height = 45, 38, 380, 120
     chart.data = series
     chart.categoryAxis.categoryNames = labels
     chart.categoryAxis.labels.fontName = FONT
@@ -547,13 +588,19 @@ def _forecast_chart(rows: pd.DataFrame):
     chart.valueAxis.labels.fontName = FONT
     chart.valueAxis.labels.fontSize = 7
     chart.valueAxis.labelTextFormat = "%0.0f"
-    for i, color in enumerate(("#3B6EA5", "#C0504D")):
+    palette = (BLUE, "#7A9E7E")
+    for i, color in enumerate(palette):
         if i < len(chart.bars):
             chart.bars[i].fillColor = colors.HexColor(color)
     try:
-        chart.legend.fontName = FONT
-        chart.legend.fontSize = 7
-        chart.legend.alignment = "right"
+        from reportlab.graphics.charts.legends import Legend
+        legend = Legend()
+        legend.x, legend.y = 45, 8
+        legend.fontName = FONT
+        legend.fontSize = 7
+        legend.colorNamePairs = [
+            (colors.HexColor(palette[i]), names[i]) for i in range(len(names))]
+        drawing.add(legend)
     except Exception:
         pass
     drawing.add(chart)
@@ -561,91 +608,206 @@ def _forecast_chart(rows: pd.DataFrame):
 
 
 def render_pdf(report: dict) -> bytes:
-    """按报告数据模型排版 PDF；图表失败自动降级为表格，不影响导出。"""
+    """按投研报告视觉规范排版 PDF；图表失败自动降级为表格，不影响导出。"""
     try:
         from reportlab.lib import colors
-        from reportlab.lib.enums import TA_CENTER, TA_LEFT
+        from reportlab.lib.enums import TA_CENTER, TA_LEFT, TA_RIGHT
         from reportlab.lib.pagesizes import A4
         from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
         from reportlab.lib.units import cm
-        from reportlab.platypus import (PageBreak, Paragraph, SimpleDocTemplate,
-                                        Spacer, Table, TableStyle)
+        from reportlab.pdfgen import canvas as pdf_canvas
+        from reportlab.platypus import (HRFlowable, PageBreak, Paragraph,
+                                        SimpleDocTemplate, Spacer, Table, TableStyle)
+        from reportlab.platypus.flowables import KeepTogether
     except ImportError as exc:  # pragma: no cover
         raise RuntimeError("未安装 reportlab，无法导出 PDF。") from exc
 
     _register_font()
     base = getSampleStyleSheet()
     body = ParagraphStyle("rp-body", parent=base["Normal"], fontName=FONT,
-                          fontSize=9.5, leading=14, alignment=TA_LEFT)
-    cover_title = ParagraphStyle("rp-cover", parent=body, fontSize=22, leading=30,
-                                 alignment=TA_CENTER, spaceAfter=6)
-    cover_sub = ParagraphStyle("rp-sub", parent=body, fontSize=11, leading=16,
-                               alignment=TA_CENTER)
-    rating_style = ParagraphStyle("rp-rating", parent=body, fontSize=14, leading=20,
-                                  alignment=TA_CENTER, textColor=colors.HexColor("#B03A2E"))
-    h1 = ParagraphStyle("rp-h1", parent=body, fontSize=13, leading=18,
-                        spaceBefore=10, spaceAfter=5,
-                        textColor=colors.HexColor("#12345E"))
-    cell = ParagraphStyle("rp-cell", parent=body, fontSize=7.5, leading=10)
-    note = ParagraphStyle("rp-note", parent=body, fontSize=8.5, leading=12,
-                          textColor=colors.HexColor("#5A6B7B"),
-                          backColor=colors.HexColor("#F2F4F7"))
+                          fontSize=9.5, leading=15.5, alignment=TA_LEFT,
+                          textColor=colors.HexColor(INK), spaceAfter=4)
+    bullet = ParagraphStyle("rp-bullet", parent=body, leftIndent=13, bulletIndent=2,
+                            bulletFontName=FONT, bulletFontSize=9, spaceAfter=3)
+    cover_kicker = ParagraphStyle("rp-kicker", parent=body, fontSize=8.5, leading=12,
+                                  alignment=TA_CENTER, textColor=colors.HexColor(BLUE))
+    cover_title = ParagraphStyle("rp-cover", parent=body, fontSize=23, leading=31,
+                                 alignment=TA_CENTER, textColor=colors.HexColor(NAVY),
+                                 spaceAfter=8)
+    cover_sub = ParagraphStyle("rp-sub", parent=body, fontSize=10, leading=15,
+                               alignment=TA_CENTER, textColor=colors.HexColor(MUTED))
+    h1 = ParagraphStyle("rp-h1", parent=body, fontSize=13, leading=19,
+                        textColor=colors.HexColor(NAVY), spaceBefore=0, spaceAfter=0)
+    cell = ParagraphStyle("rp-cell", parent=body, fontSize=7.8, leading=10.6,
+                          spaceAfter=0)
+    cell_r = ParagraphStyle("rp-cell-r", parent=cell, alignment=TA_RIGHT)
+    cell_head = ParagraphStyle("rp-cell-h", parent=cell, fontSize=7.8, leading=10.6,
+                               textColor=colors.white)
+    note_style = ParagraphStyle("rp-note", parent=body, fontSize=8.4, leading=12.6,
+                                textColor=colors.HexColor(MUTED), spaceAfter=0)
+    caption = ParagraphStyle("rp-caption", parent=body, fontSize=7.8, leading=11,
+                             textColor=colors.HexColor(MUTED), spaceAfter=0)
+    card_label = ParagraphStyle("rp-card-l", parent=body, fontSize=7.6, leading=10,
+                                alignment=TA_CENTER, textColor=colors.HexColor(MUTED))
+    card_value = ParagraphStyle("rp-card-v", parent=body, fontSize=13, leading=18,
+                                alignment=TA_CENTER, textColor=colors.HexColor(NAVY))
 
     page_w, page_h = A4
-    margin = 1.5 * cm
+    margin = 1.55 * cm
     usable = page_w - 2 * margin
+
+    def is_numeric_col(series) -> bool:
+        vals = [v for v in series.astype(str).head(40) if v not in ("", "—", "nan")]
+        if not vals:
+            return False
+        hit = sum(1 for v in vals
+                  if re.fullmatch(r"-?[\d,]+(\.\d+)?\s*(%|亿元|元|倍|元/股)?", v))
+        return hit / len(vals) >= 0.6
 
     def col_widths(df: pd.DataFrame):
         weights = []
         for col in df.columns:
+            if is_numeric_col(df[col]):
+                weights.append(7)
+                continue
             texts = [str(col)] + [str(v) for v in df[col].head(60)]
-            weights.append(min(max(max((len(t) for t in texts), default=4), 4), 30))
+            weights.append(min(max(max((len(t) for t in texts), default=4), 4), 26))
         total = float(sum(weights)) or 1.0
         return [usable * w / total for w in weights]
 
     def table(df: pd.DataFrame):
-        data = [[Paragraph(escape(str(c)), cell) for c in df.columns]]
+        heads = [Paragraph(escape(str(c)), cell_head) for c in df.columns]
+        rows = []
         for _, row in df.iterrows():
-            data.append([Paragraph(escape("" if v is None or pd.isna(v) else str(v)) or " ",
-                                   cell) for v in row])
-        t = Table(data, colWidths=col_widths(df), repeatRows=1, hAlign="LEFT")
-        style = [
-            ("GRID", (0, 0), (-1, -1), 0.35, colors.HexColor("#B9C2CC")),
-            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#E8EDF2")),
-            ("VALIGN", (0, 0), (-1, -1), "TOP"),
-            ("LEFTPADDING", (0, 0), (-1, -1), 4),
-            ("RIGHTPADDING", (0, 0), (-1, -1), 4),
-            ("TOPPADDING", (0, 0), (-1, -1), 3),
-            ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
-        ]
-        t.setStyle(TableStyle(style))
+            line = []
+            for col, v in zip(df.columns, row):
+                txt = "" if v is None or pd.isna(v) else str(v)
+                style = cell_r if is_numeric_col(df[col]) else cell
+                line.append(Paragraph(escape(txt) or " ", style))
+            rows.append(line)
+        t = Table([heads] + rows, colWidths=col_widths(df),
+                  repeatRows=1, hAlign="LEFT")
+        t.setStyle(TableStyle([
+            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor(NAVY)),
+            ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+            ("GRID", (0, 0), (-1, -1), 0.3, colors.HexColor(LINE)),
+            ("ROWBACKGROUNDS", (0, 1), (-1, -1),
+             [colors.white, colors.HexColor(TINT)]),
+            ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+            ("LEFTPADDING", (0, 0), (-1, -1), 5),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 5),
+            ("TOPPADDING", (0, 0), (-1, -1), 3.5),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 3.5),
+        ]))
         return t
 
-    story = [Spacer(1, 2.4 * cm),
-             Paragraph(escape(report["title"]), cover_title),
-             Paragraph(escape(f"报告期：{report['period']}　生成日期：{report['generated']}"),
-                      cover_sub),
-             Spacer(1, 10),
-             Paragraph(escape(f"投资评级：{report['rating']['level']}"
-                              f"{report['rating']['note']}"), rating_style),
-             Spacer(1, 14)]
-    story.append(table(pd.DataFrame(
-        [{"关键指标": k, "数值": v} for k, v in report["cover_metrics"]])))
-    story.append(Spacer(1, 14))
-    story.append(Paragraph(escape(report["source_note"]), body))
-    story.append(PageBreak())
+    def section_head(heading: str):
+        bar = Table([[""]], colWidths=[0.12 * cm], rowHeights=[0.62 * cm])
+        bar.setStyle(TableStyle([
+            ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor(BLUE)),
+            ("LEFTPADDING", (0, 0), (-1, -1), 0),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 0),
+            ("TOPPADDING", (0, 0), (-1, -1), 0),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 0),
+        ]))
+        head = Table([[bar, Paragraph(escape(heading), h1)]],
+                     colWidths=[0.34 * cm, usable - 0.34 * cm])
+        head.setStyle(TableStyle([
+            ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+            ("LEFTPADDING", (0, 0), (-1, -1), 0),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 4),
+            ("TOPPADDING", (0, 0), (-1, -1), 0),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
+        ]))
+        return [Spacer(1, 15), head,
+                HRFlowable(width="100%", thickness=0.6,
+                           color=colors.HexColor(LINE), spaceBefore=2, spaceAfter=7)]
+
+    def callout(text: str):
+        box = Table([[Paragraph(escape(text), note_style)]],
+                    colWidths=[usable])
+        box.setStyle(TableStyle([
+            ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor(TINT)),
+            ("LINEBEFORE", (0, 0), (0, -1), 2.2, colors.HexColor(BLUE)),
+            ("LEFTPADDING", (0, 0), (-1, -1), 8),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 8),
+            ("TOPPADDING", (0, 0), (-1, -1), 6),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+        ]))
+        return box
+
+    def metric_cards(items):
+        card_w = usable / 3.0
+        cards = []
+        for label, value in items:
+            inner = Table([[Paragraph(escape(str(label)), card_label)],
+                           [Paragraph(escape(str(value)), card_value)]],
+                          colWidths=[card_w - 16])
+            inner.setStyle(TableStyle([
+                ("LEFTPADDING", (0, 0), (-1, -1), 0),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 0),
+                ("TOPPADDING", (0, 0), (-1, -1), 1),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 1),
+                ("ALIGN", (0, 0), (-1, -1), "CENTER"),
+            ]))
+            cards.append(inner)
+        while len(cards) % 3:
+            cards.append("")
+        rows = [cards[i:i + 3] for i in range(0, len(cards), 3)]
+        t = Table(rows, colWidths=[card_w] * 3)
+        t.setStyle(TableStyle([
+            ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor(TINT)),
+            ("GRID", (0, 0), (-1, -1), 5, colors.white),
+            ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+            ("TOPPADDING", (0, 0), (-1, -1), 7),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 7),
+        ]))
+        return t
+
+    level = report["rating"]["level"]
+    level_color = colors.HexColor(RATING_COLORS.get(level, BLUE))
+    rating_text = f"投资评级　{level}{report['rating']['note']}"
+    badge = Table([[Paragraph(escape(rating_text), ParagraphStyle(
+        "rp-badge", parent=body, fontSize=13, leading=18, alignment=TA_CENTER,
+        textColor=level_color))]], colWidths=[9.6 * cm])
+    badge.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor(TINT)),
+        ("LINEBEFORE", (0, 0), (0, -1), 4, level_color),
+        ("TOPPADDING", (0, 0), (-1, -1), 9),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 9),
+    ]))
+
+    story = [
+        Table([[""]], colWidths=[usable], rowHeights=[0.12 * cm],
+              style=[("BACKGROUND", (0, 0), (-1, -1), colors.HexColor(NAVY))]),
+        Spacer(1, 2.0 * cm),
+        Paragraph("INVESTMENT RESEARCH　/　智能投研报告", cover_kicker),
+        Spacer(1, 8),
+        Paragraph(escape(report["title"]), cover_title),
+        Paragraph(escape(f"报告期 {report['period']}　|　生成日期 {report['generated']}"),
+                  cover_sub),
+        Spacer(1, 30),
+        badge,
+        Spacer(1, 26),
+        metric_cards(report["cover_metrics"]),
+        Spacer(1, 34),
+        Paragraph(escape(report["source_note"]), caption),
+        Spacer(1, 3),
+        Paragraph("全部数值均来自公司定期报告，可在底稿与附录中逐项追溯。", caption),
+        PageBreak(),
+    ]
 
     for sec in report["sections"]:
-        story.append(Paragraph(escape(sec["heading"]), h1))
+        story.extend(section_head(sec["heading"]))
         for block in sec["blocks"]:
             kind = block.get("type")
             if kind == "para":
                 story.append(Paragraph(escape(block["text"]), body))
             elif kind == "bullets":
                 for item in block.get("items") or []:
-                    story.append(Paragraph(escape(f"· {item}"), body))
+                    story.append(Paragraph(escape(item), bullet, bulletText="·"))
             elif kind == "note":
-                story.append(Paragraph(escape(block["text"]), note))
+                story.append(callout(block["text"]))
             elif kind == "table":
                 story.append(table(block["df"]))
             elif kind == "chart":
@@ -658,29 +820,63 @@ def render_pdf(report: dict) -> bytes:
                 except Exception:
                     drawing = None
                 if drawing is not None:
-                    story.append(drawing)
+                    story.append(KeepTogether([drawing, Spacer(1, 2)]))
                 elif block.get("fallback") is not None:
                     story.append(table(block["fallback"]))
-            story.append(Spacer(1, 7))
+            story.append(Spacer(1, 8))
 
     def on_page(canvas, doc):
         canvas.saveState()
-        canvas.setFont(FONT, 8)
-        canvas.setFillColor(colors.grey)
+        canvas.setFont(FONT, 7.8)
+        canvas.setFillColor(colors.HexColor(MUTED))
         if doc.page > 1:
-            canvas.drawString(margin, page_h - 1.0 * cm,
+            canvas.drawString(margin, page_h - 1.05 * cm,
                               f"{report['company']} · 投研报告")
-            canvas.setStrokeColor(colors.HexColor("#D5DBE3"))
-            canvas.line(margin, page_h - 1.15 * cm, page_w - margin, page_h - 1.15 * cm)
-        canvas.drawString(margin, 0.8 * cm, "数据来源：公司定期报告；不构成投资建议")
-        canvas.drawRightString(page_w - margin, 0.8 * cm, f"第 {doc.page} 页")
+            canvas.drawRightString(page_w - margin, page_h - 1.05 * cm,
+                                   f"报告期 {report['period']}")
+            canvas.setStrokeColor(colors.HexColor(LINE))
+            canvas.setLineWidth(0.6)
+            canvas.line(margin, page_h - 1.25 * cm, page_w - margin, page_h - 1.25 * cm)
         canvas.restoreState()
+
+    class NumberedCanvas(pdf_canvas.Canvas):
+        """两遍绘制：先收集页数，再统一写页脚，保证「第 X 页 / 共 Y 页」。"""
+
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self._saved = []
+
+        def showPage(self):
+            self._saved.append(dict(self.__dict__))
+            self._startPage()
+
+        def save(self):
+            total = len(self._saved)
+            for state in self._saved:
+                self.__dict__.update(state)
+                self._footer(total)
+                super().showPage()
+            super().save()
+
+        def _footer(self, total):
+            self.saveState()
+            self.setFont(FONT, 7.8)
+            self.setFillColor(colors.HexColor(MUTED))
+            self.setStrokeColor(colors.HexColor(LINE))
+            self.setLineWidth(0.5)
+            self.line(margin, 1.25 * cm, page_w - margin, 1.25 * cm)
+            self.drawString(margin, 0.85 * cm,
+                            "数据来源：公司定期报告；本报告不构成投资建议")
+            self.drawRightString(page_w - margin, 0.85 * cm,
+                                 f"第 {self._pageNumber} 页 / 共 {total} 页")
+            self.restoreState()
 
     buf = io.BytesIO()
     doc = SimpleDocTemplate(
         buf, pagesize=A4, leftMargin=margin, rightMargin=margin,
-        topMargin=1.5 * cm, bottomMargin=1.6 * cm,
+        topMargin=1.6 * cm, bottomMargin=1.7 * cm,
         title=report["title"], author="财报分析智能体",
     )
-    doc.build(story, onFirstPage=on_page, onLaterPages=on_page)
+    doc.build(story, onFirstPage=on_page, onLaterPages=on_page,
+              canvasmaker=NumberedCanvas)
     return buf.getvalue()
