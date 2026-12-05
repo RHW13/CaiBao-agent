@@ -1,4 +1,6 @@
 """归因分解：杜邦三因素连环替代、毛利率变动瀑布、管理层讨论佐证检索。"""
+import re
+
 import plotly.graph_objects as go
 
 from .evaluator import eval_text
@@ -73,15 +75,109 @@ def gross_margin_breakdown(pdf_data: dict) -> dict:
             "change": gm1 - gm0, "figure": fig}
 
 
+_HEADER_RE = re.compile(r"^.{0,60}?年度报告(?:全文)?")
+_SECTION_PREFIX_RE = re.compile(r"^[一二三四五六七八九十]+、[^。！？；]{2,24}(?:情况|分析|概述)")
+_HEADING_PREFIXES = (
+    re.compile(r"^第[一二三四五六七八九十]+节[^。！？；]{0,40}?(?=[一二三四五六七八九十]+、|（)"),
+    re.compile(r"^[一二三四五六七八九十]+、[^。！？；]{0,40}?(?=（|\d+、|$)"),
+    re.compile(r"^（[一二三四五六七八九十]+）[^。！？；]{0,30}?(?=公司|本|报告|主要|经营|$)"),
+    re.compile(r"^\d+、[^。！？；]{0,20}?(?=公司|本|报告|主要|经营|$)"),
+)
+
+
+def _strip_headings(text: str) -> str:
+    """去掉句首连续的章节编号与小标题，只保留正文。"""
+    for _ in range(3):
+        before = text
+        for pattern in _HEADING_PREFIXES:
+            text = pattern.sub("", text).strip()
+        if text == before:
+            break
+    return text
+_TAIL_PAGE_RE = re.compile(r"\s*[-—]?\s*\d{1,3}\s*[-—]?\s*$")
+_TABLE_NOISE = ("√适用", "□适用", "√不适用", "□不适用",
+                "项目账面价值", "主要资产受限情况", "单位：元", "单位:元")
+
+
+def _looks_noisy(snippet: str) -> bool:
+    """过滤勾选表、金额明细表等不适合作为叙述性引用的段落。"""
+    if any(token in snippet for token in _TABLE_NOISE):
+        return True
+    han = len(re.findall(r"[\u4e00-\u9fa5]", snippet))
+    digits = len(re.findall(r"\d", snippet))
+    return han < 18 or digits > han * 0.8
+
+
+def _clean_page_text(text: str) -> str:
+    """压缩空白，保留句子边界，便于按句截取。"""
+    text = re.sub(r"[ \t\u3000]+", " ", text or "")
+    return re.sub(r"\n{2,}", "\n", text).strip()
+
+
+def _sentence_snippet(text: str, keyword: str, max_len: int = 460) -> str:
+    """以关键词为锚点，向前回到句首、向后收束到句末，避免从句子中间截断。"""
+    text = _clean_page_text(text)
+    idx = text.find(keyword)
+    if idx < 0:
+        return ""
+    start = 0
+    for ch in "。！？；\n":
+        start = max(start, text.rfind(ch, 0, idx) + 1)
+    header = text.rfind("年度报告全文", max(0, start - 60), idx)
+    if header >= 0:
+        start = header + len("年度报告全文")
+    end = len(text)
+    for ch in "。！？；":
+        pos = text.find(ch, idx + len(keyword))
+        if pos >= 0:
+            end = min(end, pos + 1)
+    # 语句过短时向后补一句；下一句是章节标题时不拼接，避免正文混入目录
+    if end - start < 180:
+        nxt = re.match(r"\s*(?:[一二三四五六七八九十]+、|\d+、|（[一二三四五六七八九十]+）)",
+                       text[end:])
+        if not nxt:
+            for ch in "。！？":
+                pos = text.find(ch, end)
+                if pos >= 0:
+                    end = min(len(text), pos + 1)
+                    break
+    snippet = text[start:end].strip(" \n，、")
+    snippet = _HEADER_RE.sub("", snippet).strip()
+    snippet = _SECTION_PREFIX_RE.sub("", snippet).strip()
+    snippet = _strip_headings(snippet)
+    snippet = _TAIL_PAGE_RE.sub("", snippet)
+    if len(snippet) > max_len:
+        cut = snippet.rfind("。", 0, max_len)
+        snippet = (snippet[:cut + 1] if cut > 120
+                   else snippet[:max_len].rstrip("，、；") + "……")
+    return snippet
+
+
 def mdna_evidence(pdf_data: dict, keywords: list = None, limit: int = 4) -> list:
-    """在“管理层讨论与分析”章节检索佐证原文，标注为公司解释。"""
+    """在“管理层讨论与分析”章节检索佐证原文，按完整句子截取并去重。"""
     notes = build_notes(pdf_data.get("pages") or [])
+    kws = keywords or MDNA_KEYWORDS
     starts = [p for p in (pdf_data.get("stmt_starts") or {}).values() if p]
     upper = min(starts) if starts else 10 ** 9
-    hits = notes.search(keywords or MDNA_KEYWORDS, sections=["管理层讨论与分析"],
-                        limit=limit * 2, pad=180)
-    hits = [h for h in hits if 5 < h["page"] < upper][:limit]
+    hits = notes.search(kws, sections=["管理层讨论与分析"],
+                        limit=limit * 3, pad=180)
+    hits = [h for h in hits if 5 < h["page"] < upper]
     if not hits:
-        hits = [h for h in notes.search(keywords or MDNA_KEYWORDS, limit=limit * 2, pad=180)
-                if 5 < h["page"] < upper][:limit]
-    return [{"page": h["page"], "snippet": h["snippet"], "score": h["score"]} for h in hits]
+        hits = [h for h in notes.search(kws, limit=limit * 3, pad=180)
+                if 5 < h["page"] < upper]
+
+    out, seen = [], set()
+    for h in hits:
+        keyword = next((k for k in kws if k in (h.get("snippet") or "")), None)
+        snippet = (_sentence_snippet(notes.page_text(h["page"]), keyword)
+                   if keyword else _clean_page_text(h.get("snippet") or ""))
+        if len(snippet) < 12 or _looks_noisy(snippet):
+            continue
+        key = re.sub(r"\s", "", snippet)[:40]
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append({"page": h["page"], "snippet": snippet, "score": h["score"]})
+        if len(out) >= limit:
+            break
+    return out

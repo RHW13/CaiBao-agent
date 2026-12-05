@@ -151,3 +151,69 @@ def test_appendix_numbers_are_rounded(draft, pdf_data):
     for value in ratios["数值"].astype(str):
         # 比率/金额/倍数统一 2 位；天数类指标保留 1 位
         assert re.fullmatch(r"-?[\d,]+\.\d{1,2}%?|数据暂缺", value), value
+
+
+def test_infer_industry_ignores_table_header():
+    data = {"pages": [{"page": 1,
+                       "text": "项目同比增减金额占营业收入比例 100.00%"}]}
+    assert infer_industry(data) == ""
+
+
+def test_infer_industry_reads_gb_code():
+    data = {"pages": [{"page": 1, "text":
+                       "公司所处行业属于“F51批发业”，制造业属于“C33金属制品业”。"}]}
+    assert infer_industry(data) == "批发业、金属制品业"
+
+
+def test_sentence_snippet_starts_at_sentence_boundary():
+    from core.attribution import _sentence_snippet
+
+    text = ("公司采用以销定产模式，降低库存成本。"
+            "报告期内，公司积极拓展各板块业务，提升资产利用率。")
+    snippet = _sentence_snippet(text, "积极拓展")
+    assert snippet.startswith("报告期内")
+    assert snippet.endswith("。")
+
+
+def test_snippet_filters_table_noise():
+    from core.attribution import _looks_noisy
+
+    assert _looks_noisy("3、截至报告期末主要资产受限情况√适用□不适用项目账面价值")
+    assert not _looks_noisy("报告期内公司积极拓展油品批发业务，提升资产利用率。")
+
+
+def test_report_validation_clean(draft, pdf_data):
+    rep = build_report(draft, pdf_data, inputs={
+        "industry": "电力电子设备", "price": 30.0, "dividend": 0.5})
+    assert rep["validation"] == []
+
+
+def test_no_duplicate_percent_unit(draft, pdf_data):
+    rep = build_report(draft, pdf_data, inputs={
+        "industry": "电力电子设备", "price": 30.0, "dividend": 0.5})
+    key = rep["sections"][2]["blocks"][0]["df"]
+    for value, unit in zip(key["数值"], key["单位"]):
+        if unit == "%":
+            assert not str(value).endswith("%")
+
+
+def test_detail_values_formatted(draft, pdf_data):
+    import re
+
+    rep = build_report(draft, pdf_data, inputs={
+        "industry": "电力电子设备", "price": 30.0, "dividend": 0.5})
+    detail = [b["df"] for b in rep["sections"][-1]["blocks"]
+              if b["type"] == "table"][1]
+    assert set(detail["通过"]) <= {"是", "否"}
+    assert not any(re.search(r"\d{8,}", str(v)) for v in detail["结果"])
+    assert not any(str(v).endswith(".0") for v in detail["结果"])
+
+
+def test_risk_page_label(draft, pdf_data):
+    rep = build_report(draft, pdf_data, inputs={
+        "industry": "电力电子设备", "price": 30.0, "dividend": 0.5})
+    risk = rep["sections"][5]
+    tables = [b["df"] for b in risk["blocks"] if b["type"] == "table"]
+    if tables:
+        for page in tables[0]["页码"].astype(str):
+            assert page == "—" or page.startswith("第")

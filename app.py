@@ -1449,6 +1449,12 @@ with tab11:
         report = st.session_state.get("report")
         pdf_bytes = st.session_state.get("report_pdf")
         if pdf_bytes:
+            issues = (report or {}).get("validation") or []
+            if issues:
+                st.warning("完整性校验发现 "
+                           + "；".join(issues[:3])
+                           + ("…" if len(issues) > 3 else "")
+                           + "。已自动补全可推导内容，其余标注为数据暂缺。")
             pdf_preview(pdf_bytes)
             st.download_button(
                 "下载投研报告 PDF", pdf_bytes,

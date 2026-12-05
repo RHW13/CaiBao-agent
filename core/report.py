@@ -45,14 +45,30 @@ _KEY_RATIOS = [
 
 _INDUSTRY_RE = re.compile(
     r"(?:所属行业|行业分类|所处行业|证监会行业分类)[：:为]?\s*"
-    r"([\u4e00-\u9fa5A-Za-z0-9、（）()·\-]{2,28}?(?:制造业|服务业|行业|业))"
+    r"([\u4e00-\u9fa5A-Za-z0-9、（）()·\-]{2,20}?"
+    r"(?:制造业|服务业|批发业|零售业|建筑业|金融业|保险业|证券业|采矿业|"
+    r"软件和信息技术服务业|电力、热力生产和供应业))"
 )
+# 国民经济行业分类代码（如 F51 批发业 / C33 金属制品业）
+_GB_INDUSTRY_RE = re.compile(r"属于[“\"]([A-Z]\d{2}[^”\"，。；]{1,10})[”\"]")
 _BAD_INDUSTRY = ("情况", "发展", "阶段", "特点", "如下", "不适用", "公司", "行业",
-                 "分类", "主要", "变更", "无", "指引", "规定", "准则", "披露")
+                 "分类", "主要", "变更", "指引", "规定", "准则", "披露",
+                 "项目", "同比", "增减", "金额", "占", "营业收入", "营业成本",
+                 "利润", "本期", "上期")
 
 
 def _num(v, digits=2):
     return "—" if v is None or (isinstance(v, float) and pd.isna(v)) else f"{v:,.{digits}f}"
+
+
+def _num_txt(v, digits=2):
+    """表格数值：缺失统一标注「数据暂缺」，不出现空单元格。"""
+    if v is None or (isinstance(v, float) and pd.isna(v)):
+        return "数据暂缺"
+    try:
+        return f"{float(v):,.{digits}f}"
+    except (TypeError, ValueError):
+        return str(v)
 
 
 def _amt(v):
@@ -95,24 +111,66 @@ def _fmt_value(v, unit: str = "") -> str:
     return f"{x:,.2f}"
 
 
+def _fmt_check_value(v) -> str:
+    """五维明细结果：百分比 2 位，金额按亿元/万元展示，其余保留 2 位。"""
+    if v is None:
+        return "数据暂缺"
+    text = str(v).strip()
+    if text in ("数据缺失", "数据暂缺", ""):
+        return "数据暂缺"
+    if text.endswith("%"):
+        try:
+            return f"{float(text[:-1]):.2f}%"
+        except ValueError:
+            return text
+    try:
+        x = float(text.replace(",", ""))
+    except ValueError:
+        return text
+    if abs(x) >= 1e8:
+        return f"{x / 1e8:,.2f} 亿元"
+    if abs(x) >= 1e4:
+        return f"{x / 1e4:,.2f} 万元"
+    return f"{x:,.2f}"
+
+
 # ---------------- 字段推断与校验 ----------------
 
 
+def _clean_gb_industry(name: str) -> str:
+    """把「F51批发业」清理为「批发业」，并过滤表头类噪声。"""
+    name = re.sub(r"^[A-Z]\d{2}", "", (name or "").strip()).strip()
+    if not (2 <= len(name) <= 14) or not name.endswith("业"):
+        return ""
+    if any(bad in name for bad in _BAD_INDUSTRY):
+        return ""
+    return name
+
+
 def infer_industry(pdf_data: dict) -> str:
-    """从年报前部文本匹配「所属行业」等表述，返回行业名；找不到返回空串。"""
+    """从年报前部匹配行业表述；优先国民经济行业分类代码，找不到返回空串。"""
     pages = (pdf_data or {}).get("pages") or []
+    found = []
     for pg in pages[:40]:
         text = pg.get("text") or ""
+        for m in _GB_INDUSTRY_RE.finditer(text):
+            name = _clean_gb_industry(m.group(1))
+            if name and name not in found:
+                found.append(name)
+        if len(found) >= 2:
+            return "、".join(found[:2])
         for m in _INDUSTRY_RE.finditer(text):
             name = m.group(1).strip()
-            if not (2 <= len(name) <= 28):
+            if not (2 <= len(name) <= 20) or not name.endswith("业"):
+                continue
+            if name.endswith("营业") or name == "行业":
                 continue
             if any(bad in name for bad in _BAD_INDUSTRY):
                 continue
-            if "行业" in name or re.search(r"\d", name):
+            if re.search(r"\d", name):
                 continue
             return name
-    return ""
+    return "、".join(found[:2])
 
 
 def derive_metrics(draft: dict, inputs: dict = None) -> dict:
@@ -291,6 +349,101 @@ def _table(columns) -> pd.DataFrame:
     return pd.DataFrame(columns=columns)
 
 
+REQUIRED_HEADINGS = ("一、公司概况", "二、行业分析", "三、财务分析",
+                     "四、估值判断", "五、投资建议", "六、风险提示", "附录")
+_FRAGMENT_START = tuple("，。、；：）】」』,.;)")
+
+
+def _second_pass(pdf_data: dict, keywords: list, limit: int = 2) -> list:
+    """章节缺内容时的二次补全：换关键词重新检索年报原文。"""
+    from .attribution import mdna_evidence
+
+    return mdna_evidence(pdf_data, keywords, limit=limit)
+
+
+def _cite(item: dict) -> str:
+    page = item.get("page")
+    return f"{item.get('snippet') or ''}{f' [第{page}页]' if page else ''}"
+
+
+def _clean_items(items: list) -> list:
+    """清理列表项：去掉句首标点、过短项与重复项。"""
+    out, seen = [], set()
+    for text in items:
+        s = (text or "").strip().lstrip("，。、；：")
+        if len(s) < 6:
+            continue
+        key = re.sub(r"\s", "", s)[:40]
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(s)
+    return out
+
+
+def validate_report(report: dict) -> list:
+    """输出完整性校验：章节齐全、块非空、段落不以标点起始。"""
+    issues = []
+    sections = report.get("sections") or []
+    heads = [s.get("heading") or "" for s in sections]
+    for need in REQUIRED_HEADINGS:
+        if not any(h.startswith(need) for h in heads):
+            issues.append(f"缺少章节：{need}")
+    for sec in sections:
+        blocks = sec.get("blocks") or []
+        name = sec.get("heading") or "未命名章节"
+        if not blocks:
+            issues.append(f"{name} 无内容")
+        for block in blocks:
+            if block.get("type") == "para":
+                text = (block.get("text") or "").strip()
+                if len(text) < 6:
+                    issues.append(f"{name} 段落过短")
+                elif text.startswith(_FRAGMENT_START):
+                    issues.append(f"{name} 段落以标点起始")
+            elif block.get("type") == "bullets":
+                for text in block.get("items") or []:
+                    if (text or "").strip().startswith(_FRAGMENT_START):
+                        issues.append(f"{name} 列表项缺少句首")
+    return issues
+
+
+def _repair_report(report: dict, pdf_data: dict) -> None:
+    """二次补全：清理列表、补齐缺失章节的原文摘录，确保每章都有内容。"""
+    sections = report.get("sections") or []
+    for sec in sections:
+        for block in sec.get("blocks") or []:
+            if block.get("type") == "bullets":
+                block["items"] = _clean_items(block.get("items") or [])
+
+    if sections and "公司概况" in (sections[0].get("heading") or ""):
+        has_main = any(b.get("type") == "bullets" and b.get("items")
+                       for b in sections[0]["blocks"])
+        if not has_main:
+            snips = _second_pass(pdf_data, ["主营业务", "主要业务", "经营模式"], 2)
+            if snips:
+                sections[0]["blocks"].insert(1, {
+                    "type": "bullets",
+                    "items": _clean_items([_cite(s) for s in snips])})
+
+    for sec in sections:
+        if "行业分析" in (sec.get("heading") or ""):
+            has_text = any(b.get("type") == "bullets" and b.get("items")
+                           for b in sec["blocks"])
+            if not has_text:
+                snips = _second_pass(
+                    pdf_data, ["行业情况", "行业发展趋势", "市场竞争"], 2)
+                if snips:
+                    sec["blocks"].insert(1, {
+                        "type": "bullets",
+                        "items": _clean_items([_cite(s) for s in snips])})
+
+    for sec in sections:
+        if not sec.get("blocks"):
+            sec["blocks"] = [{"type": "note",
+                              "text": "数据暂缺：本期报告未检索到该章节的有效披露。"}]
+
+
 def build_report(draft: dict, pdf_data: dict, inputs: dict = None,
                  allow_llm: bool = False, skipped: list = None) -> dict:
     """把底稿组装为报告数据模型（封面 + 六章 + 附录 + 缺失清单）。"""
@@ -386,7 +539,8 @@ def build_report(draft: dict, pdf_data: dict, inputs: dict = None,
         if name not in present:
             continue
         v, unit = _ratio_lookup(ratios, name)
-        key_rows.append({"指标": name, "数值": _fmt_value(v, unit), "单位": unit})
+        key_rows.append({"指标": name, "数值": _num_txt(v, 1 if unit == "天" else 2),
+                         "单位": unit})
     if not key_rows:
         key_rows = [{"指标": "核心比率", "数值": "数据暂缺", "单位": ""}]
     blocks = [{"type": "table", "df": pd.DataFrame(key_rows)}]
@@ -405,9 +559,10 @@ def build_report(draft: dict, pdf_data: dict, inputs: dict = None,
              "贡献": f"{r['贡献']:+.2%}"} for r in dupont["rows"]])})
     margin = health.get("毛利率") or {}
     if margin.get("ok"):
+        delta = round(margin["gm_cur"] * 100, 2) - round(margin["gm_prev"] * 100, 2)
         blocks.append({"type": "para", "text":
                        f"毛利率由上期 {margin['gm_prev']:.2%} 变动至本期 {margin['gm_cur']:.2%}"
-                       f"（{margin['change']:+.2%}）。"})
+                       f"（{delta:+.2f} 个百分点）。"})
     sig_rows = [{"信号": s["名称"], "触发": "是" if s["触发"] else "否",
                  "说明": s["说明"]} for s in panel.get("signals") or []]
     if sig_rows:
@@ -431,8 +586,6 @@ def build_report(draft: dict, pdf_data: dict, inputs: dict = None,
             blocks.append({"type": "note", "text": dcf["warning"]})
     elif dcf.get("ok") is False:
         blocks.append({"type": "note", "text": f"DCF 不适用：{dcf.get('reason') or '数据不足'}。"})
-    else:
-        blocks.append({"type": "note", "text": "估值结果：数据暂缺。"})
 
     price = derived.get("每股市价")
     rel = [
@@ -480,7 +633,7 @@ def build_report(draft: dict, pdf_data: dict, inputs: dict = None,
     if risks:
         blocks.append({"type": "table", "df": pd.DataFrame([
             {"类型": r.get("类型"), "等级": r.get("等级"), "依据": r.get("依据"),
-             "页码": r.get("页码") if r.get("页码") is not None else "—"}
+             "页码": f"第{r['页码']}页" if r.get("页码") is not None else "—"}
             for r in risks])})
     else:
         blocks.append({"type": "para", "text": "本次扫描未发现规则命中的风险信号。"})
@@ -496,18 +649,36 @@ def build_report(draft: dict, pdf_data: dict, inputs: dict = None,
     blocks = []
     if not ratios.empty:
         view = ratios[["指标", "数值", "单位", "备注"]].copy()
-        view["数值"] = [_fmt_value(v, u)
+        # 页面已推导或用户补充的估值指标，回填到附录，保持与正文一致
+        for name, value in (("每股股利", derived.get("每股股利")),
+                            ("股利支付率", derived.get("股利支付率")),
+                            ("股息率", derived.get("股息率"))):
+            if value is None:
+                continue
+            if name in ("股利支付率", "股息率"):  # 衍生值为小数，比率表按百分数存储
+                value *= 100
+            mask = view["指标"] == name
+            if mask.any():
+                view.loc[mask, "数值"] = value
+                view.loc[mask, "备注"] = ""
+        view["数值"] = [_num_txt(v, 1 if u == "天" else 2)
                        for v, u in zip(view["数值"], view["单位"])]
         view["备注"] = view["备注"].map(lambda x: "" if x is None or pd.isna(x) else str(x))
         blocks.append({"type": "table", "df": view})
     if detail:
-        blocks.append({"type": "table", "df": pd.DataFrame(detail)})
+        detail_rows = []
+        for d in detail:
+            row = dict(d)
+            row["结果"] = _fmt_check_value(d.get("结果"))
+            row["通过"] = "是" if d.get("通过") else "否"
+            detail_rows.append(row)
+        blocks.append({"type": "table", "df": pd.DataFrame(detail_rows)})
     gaps = [f"{m['label']}（未提供）" for m in audit["missing"]]
     gaps += [f"{REQUIRED_FIELDS.get(k, k)}（已跳过）" for k in skipped]
     blocks.append({"type": "bullets", "items": list(dict.fromkeys(gaps)) or ["无"]})
     sections.append({"heading": "附录：完整数据与缺口清单", "blocks": blocks})
 
-    return {
+    report = {
         "company": company,
         "period": period or "数据暂缺",
         "title": f"{company} 投研报告",
@@ -520,6 +691,9 @@ def build_report(draft: dict, pdf_data: dict, inputs: dict = None,
         "generated": date.today().isoformat(),
         "source_note": "数据来源：公司定期报告，由智能体自动汇编；不构成投资建议。",
     }
+    _repair_report(report, pdf_data)
+    report["validation"] = validate_report(report)
+    return report
 
 
 # ---------------- PDF 渲染 ----------------
@@ -595,9 +769,11 @@ def _forecast_chart(rows: pd.DataFrame):
     try:
         from reportlab.graphics.charts.legends import Legend
         legend = Legend()
-        legend.x, legend.y = 45, 8
+        legend.x, legend.y = 250, 9
         legend.fontName = FONT
         legend.fontSize = 7
+        legend.columnMaximum = 2
+        legend.deltax = 90
         legend.colorNamePairs = [
             (colors.HexColor(palette[i]), names[i]) for i in range(len(names))]
         drawing.add(legend)
@@ -616,8 +792,9 @@ def render_pdf(report: dict) -> bytes:
         from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
         from reportlab.lib.units import cm
         from reportlab.pdfgen import canvas as pdf_canvas
-        from reportlab.platypus import (HRFlowable, PageBreak, Paragraph,
-                                        SimpleDocTemplate, Spacer, Table, TableStyle)
+        from reportlab.platypus import (CondPageBreak, HRFlowable, PageBreak,
+                                        Paragraph, SimpleDocTemplate, Spacer,
+                                        Table, TableStyle)
         from reportlab.platypus.flowables import KeepTogether
     except ImportError as exc:  # pragma: no cover
         raise RuntimeError("未安装 reportlab，无法导出 PDF。") from exc
@@ -798,6 +975,8 @@ def render_pdf(report: dict) -> bytes:
     ]
 
     for sec in report["sections"]:
+        # 章节标题不单独落在页脚：剩余空间不足时整体换页
+        story.append(CondPageBreak(5.5 * cm))
         story.extend(section_head(sec["heading"]))
         for block in sec["blocks"]:
             kind = block.get("type")
@@ -809,7 +988,13 @@ def render_pdf(report: dict) -> bytes:
             elif kind == "note":
                 story.append(callout(block["text"]))
             elif kind == "table":
-                story.append(table(block["df"]))
+                df = block["df"]
+                flow = table(df)
+                # 小表整体保持，避免只留一行跨页
+                if len(df) <= 9:
+                    story.append(KeepTogether([flow]))
+                else:
+                    story.append(flow)
             elif kind == "chart":
                 drawing = None
                 try:
