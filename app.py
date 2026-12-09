@@ -311,7 +311,9 @@ def analysis_task_cards() -> None:
                 st.markdown(f'<div class="cb-task-desc">{desc}</div>',
                             unsafe_allow_html=True)
                 if st.button("进入", key=f"task_{i}_{scene}", width="stretch"):
-                    st.session_state["scenario"] = scene
+                    # 不能直接写已实例化的 scenario 控件键，否则会触发
+                    # StreamlitWidgetAlreadyInstantiatedError；改为下一轮生效。
+                    st.session_state["scenario_pending"] = scene
                     st.rerun()
 
 
@@ -714,7 +716,7 @@ def history_page() -> None:
             if c2.button("打开", key=f"page_open_{rid}", width="stretch",
                          disabled=status != history.STATUS_OK):
                 st.session_state["history_active"] = rid
-                st.session_state["nav_view"] = "财报分析"
+                st.session_state["nav_view_pending"] = "财报分析"
                 st.rerun()
             if c3.button("删除", key=f"page_del_{rid}", width="stretch"):
                 confirm_delete(rid, r.get("name", ""))
@@ -760,7 +762,7 @@ def sidebar_history(uploaded=None) -> None:
                 if c1.button(label, key=f"hist_open_{rid}", width="stretch",
                              help="点击打开该文档的分析结果"):
                     st.session_state["history_active"] = rid
-                    st.session_state["nav_view"] = "财报分析"
+                    st.session_state["nav_view_pending"] = "财报分析"
                     st.rerun()
                 if c2.button("删除", key=f"hist_del_{rid}", width="stretch"):
                     confirm_delete(rid, record.get("name") or "")
@@ -772,6 +774,12 @@ def sidebar_history(uploaded=None) -> None:
 # ---------------- 侧边栏 ----------------
 ui.sidebar_brand()
 sidebar_identity()
+
+# 历史记录页的“打开”按钮与导航控件在同一轮渲染，不能直接改写已实例化的
+# nav_view；先写 pending，下一轮在导航控件创建前生效。
+_pending_view = st.session_state.pop("nav_view_pending", None)
+if _pending_view in ("财报分析", "我的历史记录"):
+    st.session_state["nav_view"] = _pending_view
 
 # 历史记录入口仅登录后出现；未登录只保留分析功能
 if LOGGED_IN:
@@ -827,6 +835,11 @@ if source is None and st.session_state.get("_sample_active"):
         source = _HistoryFile({"name": "示例_159.pdf", "size": len(_blob)}, _blob)
     else:
         st.session_state.pop("_sample_active", None)
+
+# 任务卡点击后通过 pending 在控件创建前写入，避免修改已实例化的控件状态。
+_pending_scene = st.session_state.pop("scenario_pending", None)
+if _pending_scene in ("研究", "选股", "排雷", "拐点"):
+    st.session_state["scenario"] = _pending_scene
 
 scenario = st.sidebar.radio(
     "分析场景", ["研究", "选股", "排雷", "拐点"], key="scenario",
