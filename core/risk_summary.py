@@ -107,7 +107,8 @@ def _rule_risk_points(top_signals: list, top3: list, dim_scores: dict) -> list:
         cite = f"[第{page}页]" if page is not None else ""
         points.append({
             "text": f"「{s['类型']}」评级为 {s['等级']}：{s.get('依据', '')}" + cite,
-            "citations": ({"page": page, "quote": quote} if page is not None and quote else None),
+            "citations": ([{"page": page, "quote": quote}]
+                          if page is not None and quote else None),
         })
     for dim in top3:
         score = dim_scores.get(dim)
@@ -213,6 +214,27 @@ def _llm_summary(signals, dim_scores, top_signals, top3):
 # ---------------- 对外入口 ----------------
 
 
+def _norm_citations(raw) -> list:
+    """把引用统一为 [{page, quote}]，兼容 dict/字符串等历史或异常结构。"""
+    if isinstance(raw, dict):
+        raw = [raw]
+    elif not isinstance(raw, (list, tuple)):
+        raw = []
+    out, seen = [], set()
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        try:
+            page = int(item.get("page"))
+        except (TypeError, ValueError):
+            continue
+        if page in seen:
+            continue
+        seen.add(page)
+        out.append({"page": page, "quote": str(item.get("quote") or "")})
+    return out
+
+
 def risk_summary(signals, dim_scores, dim_detail, use_llm: bool = True) -> dict:
     """生成风险总结，返回结构化 dict 供前端渲染。"""
     top3 = top_dims(dim_scores, dim_detail)
@@ -229,9 +251,11 @@ def risk_summary(signals, dim_scores, dim_detail, use_llm: bool = True) -> dict:
         except Exception as exc:
             note = f"LLM 生成未通过校验，已回退规则模板。（{type(exc).__name__}）"
 
-    # 为规则/LLM 风险点补充页码引用，供前端悬浮预览
+    # 为规则/LLM 风险点补充页码引用，供前端悬浮预览；同时统一结构，
+    # 避免 dict 被当作可迭代对象导致前端按字符串取 page 报错。
     page_map = {s.get("页码"): (s.get("原文") or "") for s in signals}
     for p in points:
+        p["citations"] = _norm_citations(p.get("citations")) or None
         if p.get("citations"):
             continue
         cited = []
@@ -239,7 +263,7 @@ def risk_summary(signals, dim_scores, dim_detail, use_llm: bool = True) -> dict:
             page = int(m.group(1))
             if page in page_map:
                 cited.append({"page": page, "quote": page_map[page]})
-        p["citations"] = cited or None
+        p["citations"] = _norm_citations(cited) or None
 
     return {
         "top_dims": top3,

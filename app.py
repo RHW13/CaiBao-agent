@@ -4,6 +4,7 @@
 """
 import base64
 import hashlib
+import logging
 import os
 import tempfile
 from datetime import datetime
@@ -12,6 +13,8 @@ from pathlib import Path
 
 import pandas as pd
 import streamlit as st
+
+logger = logging.getLogger(__name__)
 
 from core.statements import load_pdf
 from core import history, identity
@@ -1464,12 +1467,20 @@ with tab6:
         help="开启后综合风险信号与五维评分生成归纳；LLM 优先，失败自动回退规则模板。",
     )
     if use_summary:
-        summary = risk_summary(
-            signals,
-            dim_scores if _adapt["five_dim_applicable"] else {},
-            dim_detail if _adapt["five_dim_applicable"] else [],
-            use_llm=get_llm_client() is not None,
-        )
+        try:
+            summary = risk_summary(
+                signals,
+                dim_scores if _adapt["five_dim_applicable"] else {},
+                dim_detail if _adapt["five_dim_applicable"] else [],
+                use_llm=get_llm_client() is not None,
+            )
+        except Exception:
+            # 降级：总结失败不能中断整个分析页，保留上方原始信号供查看。
+            logger.exception("risk_summary failed | file=%s signals=%d",
+                             file_key, len(signals))
+            summary = {"risk_points": [], "paths": [], "investment_advice": "",
+                       "note": ""}
+            st.warning("风险总结生成失败，已降级为原始信号列表；其余分析不受影响。")
         if summary["note"]:
             st.caption(summary["note"])
         if not summary["risk_points"] and not summary["paths"]:
@@ -1478,11 +1489,18 @@ with tab6:
             st.markdown("##### 核心风险点")
             if summary["risk_points"]:
                 for p in summary["risk_points"]:
-                    body = _html_escape(p["text"])
-                    for c in p.get("citations") or []:
+                    text = str(p.get("text") or "")
+                    body = _html_escape(text)
+                    citations = p.get("citations") or []
+                    if isinstance(citations, dict):
+                        citations = [citations]
+                    for c in citations:
+                        if not isinstance(c, dict) or c.get("page") is None:
+                            logger.warning("drop malformed citation | file=%s", file_key)
+                            continue
                         body = body.replace(
                             f"[第{c['page']}页]",
-                            cite_html(c["page"], c["quote"]),
+                            cite_html(c["page"], c.get("quote") or ""),
                         )
                     st.markdown(f"<div class='cb-summary cb-risk-point'>{body}</div>",
                                 unsafe_allow_html=True)
@@ -1509,7 +1527,14 @@ with tab6:
 
 with tab7:
     st.caption("5 条背离规则独立打分；预警分 = 触发信号权重之和（满分 100）。")
-    panel = memo(f"trend|{file_key}", lambda: trend_panel(data))
+    try:
+        panel = memo(f"trend|{file_key}", lambda: trend_panel(data))
+    except Exception:
+        # 降级：拐点计算失败时展示空结果，避免整页中断影响其他页签。
+        logger.exception("trend_panel failed | file=%s", file_key)
+        panel = {"score": 0, "level": "数据不足", "signals": [], "track": [],
+                 "series": pd.DataFrame()}
+        st.warning("拐点信号计算失败，已降级为空结果；请检查报表科目完整性。")
     t1, t2 = st.columns(2)
     t1.metric("预警分", f"{panel['score']} / 100")
     t2.metric("风险等级", panel["level"])
@@ -1546,7 +1571,12 @@ with tab7:
     )
     st.caption("下一步跟踪：" + ("、".join(panel["track"]) if panel["track"] else "无"))
 
-    bt = backtest(panel["series"])
+    try:
+        bt = backtest(panel["series"])
+    except Exception:
+        logger.exception("backtest failed | file=%s", file_key)
+        bt = {"insufficient": True, "periods": 0, "rows": [],
+              "reason": "回测计算失败"}
     if bt["insufficient"]:
         st.info(
             f"历史回测：当前仅 {bt['periods']} 期，样本不足（需 ≥3 期）。"

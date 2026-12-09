@@ -6,6 +6,7 @@ from core.forecast import valuation_summary
 from core.quality import earnings_quality
 from core.ratios import build_data
 from core.risk import accounting_quality, scan_risks
+from core.risk_summary import _norm_citations, risk_summary
 from core.scores import wal_score
 from core.structure import balance_common_size
 
@@ -28,6 +29,25 @@ def test_cashflow_structure_pattern(pdf_data):
     assert len(result["rows"]) == 3
     assert result["pattern"]
     assert set(result["signs"]) <= {"+", "-", "0", "?"}
+
+
+def test_risk_summary_citations_are_list_of_dicts(pdf_data):
+    """风险点引用必须是 [{page, quote}]，避免前端把 dict 当列表迭代触发 TypeError。"""
+    signals = scan_risks(pdf_data, use_llm=False)["signals"]
+    summary = risk_summary(signals, {}, [], use_llm=False)
+    assert summary["risk_points"]
+    for point in summary["risk_points"]:
+        cites = point.get("citations")
+        assert cites is None or isinstance(cites, list)
+        for c in cites or []:
+            assert isinstance(c, dict)
+            assert isinstance(c.get("page"), int)
+
+
+def test_norm_citations_tolerates_bad_shapes():
+    assert _norm_citations({"page": 3, "quote": "x"}) == [{"page": 3, "quote": "x"}]
+    assert _norm_citations(["bad", {"page": "4"}]) == [{"page": 4, "quote": ""}]
+    assert _norm_citations(None) == []
 
 
 def test_balance_common_size_rows(pdf_data):
