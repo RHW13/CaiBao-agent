@@ -302,7 +302,7 @@ CB_BOOTSTRAP_PASSWORD = "your-password"
 | 页面能开但问答/结论不走 LLM | Secrets 未配置或名称拼错；保存后必须 Reboot |
 | `git` 不是内部或外部命令 | 未安装 Git，或安装后未重开终端 |
 | `push` 报 403 / 认证失败 | 密码处需填 Personal Access Token，而非账号密码 |
-| 上传大文件报内存错误 | Community Cloud 单应用内存约 1GB，建议 ≤50MB 的年报 |
+| 上传大文件报内存错误 | Community Cloud 单应用内存约 1GB，建议 ≤100MB 的年报；超大文件解析较慢 |
 | 构建很慢或失败 | 首次安装 pandas/plotly 较慢，可查看 Build logs 定位具体包 |
 
 > `data/` 下的样本 PDF 不会上传，云端不需要它们；`tests/` 也无需在云端运行。

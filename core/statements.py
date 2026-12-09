@@ -523,7 +523,7 @@ def _parse_statement(pages: list, start_page: int, end_markers: list, stop_page:
                             (min(abs(c["center"] - cx), abs(c["right"] - w["x1"])), i)
                             for i, c in enumerate(value_cols)
                         )
-                        if dist <= 20 and vals[idx] is None:
+                        if dist <= 26 and vals[idx] is None:
                             vals[idx] = _parse_num(w["text"])
                     nums = [v for v in vals if v is not None]
                 else:
@@ -773,6 +773,12 @@ def _clean_company(name: str, glossary: bool = False) -> str:
         if cleaned == name:
             break
         name = cleaned
+    # 简称与全称重复拼接（如「贵州茅台贵州茅台酒股份有限公司」）只保留一份
+    dup = re.match(r"^(.{2,10}?)\1", name)
+    if dup and len(name) > len(dup.group(0)):
+        rest = name[len(dup.group(1)):]
+        if any(k in rest for k in ("公司", "银行", "集团")):
+            name = rest
     name = name.split()[0] if name.split() else name
     body = _COMPANY_BODY_RE.search(name) or _COMPANY_SHORT_RE.search(name)
     if body:
@@ -805,13 +811,14 @@ def _check_identity(df, warnings: list) -> None:
         )
 
 
-def load_pdf(path: str) -> dict:
+def load_pdf(path: str, progress_cb=None) -> dict:
     """解析年报 PDF，返回三表 DataFrame 与元信息。
 
     额外返回 traces：{报表键: [{account, page, pages, x0, x1, top, bottom, text, values}]}，
     记录每个科目在 PDF 中的页码与坐标，供指标溯源使用。
+    progress_cb(done, total) 用于页面解析进度，不改变返回结构。
     """
-    pages = pdf_loader.extract_pages(path)
+    pages = pdf_loader.extract_pages(path, progress_cb=progress_cb)
     starts = pdf_loader.detect_statement_pages(pages)
     unit_info = detect_unit(pages, starts)
     meta = _extract_meta(pages)

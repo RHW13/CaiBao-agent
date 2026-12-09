@@ -53,10 +53,37 @@ def dividend_plan(pdf_data: dict, data: dict):
     info = {"per_ten": per_ten, "dps": dps, "page": pg["page"],
             "snippet": _snippet(text, anchor), "payout": None}
     profit = data.get("归母净利润") or data.get("净利润")
-    shares = data.get("股本")
+    shares = data.get("股数") or data.get("股本")
     if profit and shares and profit > 0:
         info["payout"] = dps * shares / profit
     return info
+
+
+def shareholder_return_summary(pdf_data: dict, data: dict) -> dict:
+    """分红/回购/增发与少数股东占比的轻量摘要；无披露时明确“未检索到”。"""
+    out = {"dividend": dividend_plan(pdf_data, data),
+           "buyback": None, "issuance": None, "scope": None, "minority": None}
+
+    for key, anchors in (("buyback", ("股份回购", "回购股份", "回购公司股份")),
+                         ("issuance", ("非公开发行", "向特定对象发行", "增发")),
+                         ("scope", ("合并范围变更", "合并范围发生变化",
+                                    "新设子公司", "处置子公司"))):
+        pg, text, anchor = _locate(pdf_data, anchors)
+        if pg is not None:
+            out[key] = {"page": pg["page"], "snippet": _snippet(text, anchor)}
+
+    profit = data.get("净利润")
+    minority_profit = data.get("少数股东损益")
+    equity = data.get("所有者权益合计")
+    minority_equity = data.get("少数股东权益")
+    if profit not in (None, 0) and minority_profit is not None:
+        out["minority"] = {
+            "profit_ratio": minority_profit / profit,
+            "equity_ratio": (minority_equity / equity
+                             if minority_equity is not None and equity not in (None, 0)
+                             else None),
+        }
+    return out
 
 
 def shareholders(pdf_data: dict):

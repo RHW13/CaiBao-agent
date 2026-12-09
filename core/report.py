@@ -14,7 +14,8 @@ from html import escape
 import pandas as pd
 
 from . import config
-from .disclosure import dividend_plan
+from .disclosure import dividend_plan, shareholder_return_summary
+from .forecast import dcf as dcf_value
 from .ratios import build_data
 from .risk_summary import score_paths, top_dims
 
@@ -26,7 +27,8 @@ INK = "#1F2A37"
 MUTED = "#5F7183"
 LINE = "#D8E0E8"
 TINT = "#F4F7FA"
-RATING_COLORS = {"增持": "#1E7A4B", "中性": "#A6761D", "谨慎": "#B03A2E"}
+RATING_COLORS = {"增持": "#1E7A4B", "中性": "#A6761D", "谨慎": "#B03A2E",
+                 "未评级": "#55606E"}
 
 REQUIRED_FIELDS = {
     "company": "公司简称",
@@ -55,6 +57,36 @@ _BAD_INDUSTRY = ("情况", "发展", "阶段", "特点", "如下", "不适用", 
                  "分类", "主要", "变更", "指引", "规定", "准则", "披露",
                  "项目", "同比", "增减", "金额", "占", "营业收入", "营业成本",
                  "利润", "本期", "上期")
+# 年报常只写“所属行业：工业自动化”或直接在业务章节描述，缺少“xx业”后缀；
+# 用高精度关键词兜底，仅当至少出现 2 次时采用，避免单次提及误判。
+_INDUSTRY_HINTS = (
+    ("半导体/集成电路", ("半导体", "集成电路", "芯片设计", "晶圆")),
+    ("工业自动化/仪器仪表", ("工业自动化", "仪器仪表", "控制系统装置")),
+    ("医药生物", ("医药制造", "生物制品", "医疗器械", "药品研发")),
+    ("食品饮料", ("食品制造", "饮料制造", "白酒", "乳制品")),
+    ("基础化工", ("化学原料", "化学制品", "化工新材料")),
+    ("汽车零部件", ("汽车零部件", "汽车部件")),
+    ("软件和信息技术服务业", ("软件产品", "信息技术服务", "云计算服务",
+                              "网络安全", "安全软件")),
+    ("纺织服饰", ("服装", "服饰", "纺织")),
+    ("出版传媒", ("出版物", "图书发行", "出版传媒")),
+    ("电力设备", ("电机", "微特电机", "输配电", "光伏", "锂电池", "电气设备")),
+    ("电子材料", ("电子材料", "磁性材料", "靶材", "液晶材料")),
+    ("环保", ("环保设备", "固废处理", "危废处理")),
+    ("通信设备", ("光通信", "光模块", "通信设备")),
+    ("广告营销", ("广告", "营销服务")),
+    ("非金属材料", ("高岭土", "非金属矿")),
+)
+
+
+def _hint_industry(pages: list) -> str:
+    text = "".join((pg.get("text") or "") for pg in pages[:60])
+    best, best_hits = "", 1
+    for name, words in _INDUSTRY_HINTS:
+        hits = sum(text.count(w) for w in words)
+        if hits > best_hits:
+            best, best_hits = name, hits
+    return best
 
 
 def _num(v, digits=2):
@@ -170,7 +202,7 @@ def infer_industry(pdf_data: dict) -> str:
             if re.search(r"\d", name):
                 continue
             return name
-    return "、".join(found[:2])
+    return "、".join(found[:2]) or _hint_industry(pages)
 
 
 def derive_metrics(draft: dict, inputs: dict = None) -> dict:
@@ -241,6 +273,14 @@ def rating(draft: dict, derived: dict, price) -> dict:
     grade_label = health.get("等级") or "—"
     risks = draft.get("风险清单") or []
     high = sum(1 for r in risks if r.get("等级") == "高危")
+    if health.get("适用") is False:
+        return {"level": "未评级", "note": "", "total": None, "high": high,
+                "reasons": [
+                    "检测到金融企业报表，五维评分、Altman Z 与经营现金流 DCF 不适用，"
+                    "未给出投资评级。",
+                    f"风险扫描命中 {len(risks)} 条信号，其中高危 {high} 条。",
+                ],
+                "upgrade": []}
     nonstd = any(r.get("类型") == "审计意见" and r.get("等级") in ("高危", "关注")
                  for r in risks)
     dcf = (draft.get("估值") or {}).get("DCF") or {}
@@ -318,10 +358,20 @@ def industry_block(draft: dict, pdf_data: dict, inputs: dict, allow_llm: bool) -
     info = draft.get("行业与经营") or {}
     name = (inputs.get("industry") or info.get("行业")
             or infer_industry(pdf_data)).strip() or "数据暂缺"
-    snippets = [
+    raw = [
         {"page": s.get("page"), "text": s.get("snippet") or s.get("text") or ""}
         for s in (info.get("行业摘录") or []) if s
     ]
+    # 行业段落误抓“公司从事的主要业务”时，与公司概况重复；去掉这类摘录。
+    # 同时剔除“详见本报告本节……”等交叉引用句，它们不是行业内容。
+    _pointer = ("详见本报告", "参见本报告", "敬请查阅", "敬请参阅", "详见本节")
+    snippets = [s for s in raw
+                if not any(k in s["text"] for k in
+                           ("公司从事的主要业务", "主营业务分", "主要产品及用途"))
+                and not any(p in s["text"] for p in _pointer)]
+    if not snippets:
+        snippets = [s for s in raw if "行业" in s["text"] and "地位" not in s["text"]
+                    and not any(p in s["text"] for p in _pointer)]
     peer = (draft.get("对标") or {}).get("明细")
     ai_note = None
     if allow_llm and name != "数据暂缺":
@@ -487,7 +537,8 @@ def build_report(draft: dict, pdf_data: dict, inputs: dict = None,
         ("净资产收益率(ROE)", _ratio_text(roe, roe_u)),
         ("销售毛利率", _ratio_text(gm, gm_u)),
         ("资产负债率", _ratio_text(lev, lev_u)),
-        ("五维综合评分", f"{rt['total']:.1f} / 100"),
+        ("五维综合评分", "不适用（金融企业）" if rt["total"] is None
+         else f"{rt['total']:.1f} / 100"),
     ]
 
     sections = []
@@ -497,7 +548,8 @@ def build_report(draft: dict, pdf_data: dict, inputs: dict = None,
         {"项目": "公司", "内容": company},
         {"项目": "报告期", "内容": period or "数据暂缺"},
         {"项目": "所属行业", "内容": industry["name"]},
-        {"项目": "报表单位", "内容": meta.get("unit") or "元"},
+        {"项目": "报表单位", "内容": (meta.get("unit") or "元")
+         + ("（未识别单位，按元处理）" if meta.get("unit_assumed") else "")},
     ])
     blocks = [{"type": "table", "df": info_df}]
     main_snips = (draft.get("行业与经营") or {}).get("主营摘录") or []
@@ -527,6 +579,8 @@ def build_report(draft: dict, pdf_data: dict, inputs: dict = None,
                 lambda x: "—" if x is None or pd.isna(x) else _fmt_value(x))
         blocks.append({"type": "para", "text": "同行对标（与已上传同行公司比较）："})
         blocks.append({"type": "table", "df": peer})
+        blocks.append({"type": "note", "text":
+                       "同行数据取自各自最近报告期，未统一年化；跨期间、跨行业对比仅供参考。"})
     if industry["ai_note"]:
         blocks.append({"type": "note",
                        "text": f"{industry['ai_note']['label']}：{industry['ai_note']['text']}"})
@@ -544,7 +598,19 @@ def build_report(draft: dict, pdf_data: dict, inputs: dict = None,
     if not key_rows:
         key_rows = [{"指标": "核心比率", "数值": "数据暂缺", "单位": ""}]
     blocks = [{"type": "table", "df": pd.DataFrame(key_rows)}]
-    if dims:
+    if not ratios.empty:
+        roe_row = ratios[ratios["指标"] == "净资产收益率(ROE)"]
+        if not roe_row.empty:
+            caliber = roe_row.iloc[0].get("口径") or "标准"
+            label = "期末净资产" if caliber == "标准" else f"{caliber}净资产"
+            blocks.append({"type": "note", "text":
+                           f"ROE 按{label}口径计算；年报披露的加权平均 ROE "
+                           "可能与此存在差异。"})
+    if health.get("适用") is False:
+        blocks.append({"type": "note", "text":
+                       "检测到金融企业报表，五维评分与 Altman Z 不适用，"
+                       "本节仅列示比率与杜邦/毛利率等可计算指标。"})
+    elif dims:
         blocks.append({"type": "para", "text":
                        f"五维综合评分 {rt['total']:.1f} / 100（{health.get('等级') or '—'}）。"})
         blocks.append({"type": "chart", "kind": "five_dim", "data": dims,
@@ -584,8 +650,26 @@ def build_report(draft: dict, pdf_data: dict, inputs: dict = None,
         blocks.append({"type": "table", "df": pd.DataFrame(dcf_rows)})
         if dcf.get("warning"):
             blocks.append({"type": "note", "text": dcf["warning"]})
+        # 关键假设敏感性：增速上下调整 5 个百分点
+        sens_rows = []
+        for adjust in (-0.05, 0.0, 0.05):
+            alt = dcf_value(pdf_data, growth_adjust=adjust)
+            if alt.get("ok") and alt.get("applicable", True):
+                sens_rows.append({"增速调整": f"{adjust:+.0%}",
+                                  "每股价值": (f"{alt['per_share']:.2f} 元"
+                                           if alt.get("per_share") is not None else "数据暂缺")})
+        if len(sens_rows) >= 2:
+            blocks.append({"type": "para", "text":
+                           "DCF 敏感性（WACC 10%、永续增长 3%，仅调整预测期增速）："})
+            blocks.append({"type": "table", "df": pd.DataFrame(sens_rows)})
+    elif dcf.get("ok") and not dcf.get("applicable", True):
+        blocks.append({"type": "note", "text":
+                       f"DCF 不适用：{dcf.get('reason') or '金融企业或负净资产情形'}"})
     elif dcf.get("ok") is False:
         blocks.append({"type": "note", "text": f"DCF 不适用：{dcf.get('reason') or '数据不足'}。"})
+    warnings = valuation.get("预测预警") or []
+    for warning in warnings:
+        blocks.append({"type": "note", "text": warning})
 
     price = derived.get("每股市价")
     rel = [
@@ -600,6 +684,9 @@ def build_report(draft: dict, pdf_data: dict, inputs: dict = None,
                                   else f"{derived['股利支付率']:.2%}")},
     ]
     blocks.append({"type": "table", "df": pd.DataFrame(rel)})
+    blocks.append({"type": "note", "text":
+                   "相对估值与 DCF 是两种不同视角，需结合行业、盈利质量与假设差异交叉判断；"
+                   "本报告不输出目标价或买卖建议。"})
     if not price:
         blocks.append({"type": "note", "text": "未提供每股市价，相对估值与估值空间标注为数据暂缺。"})
     rows = forecast
@@ -618,14 +705,19 @@ def build_report(draft: dict, pdf_data: dict, inputs: dict = None,
     blocks = [
         {"type": "para", "text": f"投资评级：{rt['level']}{rt['note']}"},
         {"type": "bullets", "items": rt["reasons"]},
-        {"type": "para", "text": "评级上调至「增持」需同时满足以下条件："},
-        {"type": "table", "df": pd.DataFrame(
-            [{"序号": i + 1, "触发条件": t} for i, t in enumerate(rt["upgrade"])])},
-        {"type": "note", "text":
-         "评级规则：五维总分 < 40、高危风险 ≥ 2 条或审计意见非标 → 谨慎；"
-         "总分 ≥ 70、高危为 0 且（DCF 适用时每股价值/市价 ≥ 1.15）→ 增持；其余 → 中性。"
-         "本评级仅基于公开财报的规则化计算，不构成投资建议。"},
     ]
+    if rt.get("total") is not None:
+        blocks.append({"type": "para", "text": "评级上调至「增持」需同时满足以下条件："})
+        blocks.append({"type": "table", "df": pd.DataFrame(
+            [{"序号": i + 1, "触发条件": t} for i, t in enumerate(rt["upgrade"])])})
+        blocks.append({"type": "note", "text":
+                       "评级规则：五维总分 < 40、高危风险 ≥ 2 条或审计意见非标 → 谨慎；"
+                       "总分 ≥ 70、高危为 0 且（DCF 适用时每股价值/市价 ≥ 1.15）→ 增持；"
+                       "其余 → 中性。本评级仅基于公开财报的规则化计算，不构成投资建议。"})
+    else:
+        blocks.append({"type": "note", "text":
+                       "金融企业不适用工商企业五维评分与经营现金流 DCF，"
+                       "本报告不输出评级与目标价，仅列示风险与可计算指标。"})
     sections.append({"heading": "五、投资建议", "blocks": blocks})
 
     # 六、风险提示
@@ -638,7 +730,9 @@ def build_report(draft: dict, pdf_data: dict, inputs: dict = None,
     else:
         blocks.append({"type": "para", "text": "本次扫描未发现规则命中的风险信号。"})
     from .risk_summary import risk_summary as _risk_summary
-    summary = _risk_summary(risks, dims, detail, use_llm=False)
+    applicable = health.get("适用", True)
+    summary = _risk_summary(risks, dims if applicable else {},
+                            detail if applicable else [], use_llm=False)
     points = [p["text"] for p in summary.get("risk_points") or []]
     if points:
         blocks.append({"type": "para", "text": "核心风险归纳："})
@@ -673,6 +767,38 @@ def build_report(draft: dict, pdf_data: dict, inputs: dict = None,
             row["通过"] = "是" if d.get("通过") else "否"
             detail_rows.append(row)
         blocks.append({"type": "table", "df": pd.DataFrame(detail_rows)})
+    if pdf_data:
+        _data = build_data(pdf_data)
+        sr = shareholder_return_summary(pdf_data, _data)
+        sr_lines = []
+        if sr["dividend"]:
+            d = sr["dividend"]
+            payout = (f"，支付率约 {d['payout']:.1%}" if d.get("payout") is not None else "")
+            sr_lines.append(f"分红：每 10 股派 {d['per_ten']:.2f} 元（含税）{payout}（第{d['page']}页）")
+        else:
+            sr_lines.append("分红：本次规则未检索到现金分红方案")
+        for key, label in (("buyback", "回购"), ("issuance", "增发"),
+                           ("scope", "合并范围变化")):
+            item = sr.get(key)
+            sr_lines.append(f"{label}：第{item['page']}页有相关披露" if item
+                            else f"{label}：本次规则未检索到相关披露")
+        if sr["minority"]:
+            m = sr["minority"]
+            profit_txt = ("少数股东损益为负（亏损）"
+                          if m["profit_ratio"] < 0
+                          else f"损益占净利润 {m['profit_ratio']:.1%}")
+            eq = ""
+            if m.get("equity_ratio") is not None:
+                eq = ("，少数股东权益为负" if m["equity_ratio"] < 0
+                      else f"，少数股东权益占比 {m['equity_ratio']:.1%}")
+            sr_lines.append(f"少数股东：{profit_txt}{eq}")
+        else:
+            sr_lines.append("少数股东：未提取到少数股东损益数据")
+        blocks.append({"type": "para", "text": "股东回报与合并范围（辅助信息）"})
+        blocks.append({"type": "bullets", "items": sr_lines})
+        blocks.append({"type": "note", "text":
+                       "说明：会计质量、分红/回购/合并范围均为关键词检索结果，"
+                       "“未检索到”不代表事项不存在，需结合附注人工复核。"})
     gaps = [f"{m['label']}（未提供）" for m in audit["missing"]]
     gaps += [f"{REQUIRED_FIELDS.get(k, k)}（已跳过）" for k in skipped]
     blocks.append({"type": "bullets", "items": list(dict.fromkeys(gaps)) or ["无"]})

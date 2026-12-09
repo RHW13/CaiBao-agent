@@ -7,8 +7,8 @@ import pytest
 from core import report as rp
 from core.draft import assemble
 from core.report import (
-    _fmt_value, audit_fields, build_report, derive_metrics, infer_industry,
-    rating, render_pdf,
+    _fmt_value, audit_fields, build_report, derive_metrics, industry_block,
+    infer_industry, rating, render_pdf,
 )
 
 
@@ -79,6 +79,17 @@ def test_infer_industry_from_text():
 def test_infer_industry_rejects_noise():
     data = {"pages": [{"text": "所属行业情况1、行业的发展阶段、基本特点、主要经营模式"}]}
     assert infer_industry(data) == ""
+
+
+def test_industry_block_drops_cross_references():
+    """行业摘录中的“详见本报告本节……”是交叉引用，不是行业内容，应剔除。"""
+    draft = {"行业与经营": {"行业摘录": [
+        {"page": 5, "snippet": "行业发展情况：市场规模同比增长 10%。"},
+        {"page": 6, "snippet": "详见本报告本节“一、报告期内公司从事的业务情况”。"},
+    ]}}
+    out = industry_block(draft, {}, {"industry": "测试行业"}, False)
+    assert any("市场规模" in s["text"] for s in out["snippets"])
+    assert all("详见本报告" not in s["text"] for s in out["snippets"])
 
 
 def test_audit_fields_derives_price_from_market_cap():
@@ -207,6 +218,58 @@ def test_detail_values_formatted(draft, pdf_data):
     assert set(detail["通过"]) <= {"是", "否"}
     assert not any(re.search(r"\d{8,}", str(v)) for v in detail["结果"])
     assert not any(str(v).endswith(".0") for v in detail["结果"])
+
+
+def test_financial_industry_detection():
+    import pandas as pd
+
+    from core.adapt import adaptation
+
+    insurance = {
+        "balance_sheet": pd.DataFrame({"科目": ["资产总计", "保险合同准备金"]}),
+        "income": pd.DataFrame({"科目": ["保险服务收入", "净利润"]}),
+        "meta": {"period": "年度报告"},
+    }
+    ad = adaptation(insurance)
+    assert ad["financial_type"] == "保险"
+    assert ad["five_dim_applicable"] is False
+    assert ad["dcf_applicable"] is False
+
+    bank = {
+        "balance_sheet": pd.DataFrame({"科目": ["资产总计", "发放贷款和垫款", "吸收存款"]}),
+        "income": pd.DataFrame({"科目": ["利息净收入", "净利润"]}),
+        "meta": {"period": "年度报告"},
+    }
+    assert adaptation(bank)["financial_type"] == "银行"
+
+    industrial = {
+        "balance_sheet": pd.DataFrame({"科目": ["资产总计", "存货"]}),
+        "income": pd.DataFrame({"科目": ["营业收入", "营业成本"]}),
+        "meta": {},
+    }
+    assert adaptation(industrial)["financial_type"] == ""
+
+
+def test_financial_rating_not_issued():
+    from core.report import rating
+
+    draft = {
+        "财务体检": {"适用": False, "总分": 0, "等级": "不适用",
+                   "五维": {}, "五维明细": []},
+        "风险清单": [{"类型": "审计意见", "等级": "提示"}],
+        "估值": {"DCF": {"ok": False, "reason": "金融企业不适用"}},
+    }
+    result = rating(draft, {}, None)
+    assert result["level"] == "未评级"
+    assert result["total"] is None
+    assert "金融企业" in result["reasons"][0]
+
+
+def test_company_name_duplicate_prefix_removed():
+    from core.statements import _clean_company
+
+    assert _clean_company("贵州茅台贵州茅台酒股份有限公司") == "贵州茅台酒股份有限公司"
+    assert _clean_company("中国石油中国石油天然气股份有限公司") == "中国石油天然气股份有限公司"
 
 
 def test_risk_page_label(draft, pdf_data):

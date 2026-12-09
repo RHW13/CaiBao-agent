@@ -162,7 +162,7 @@ def bank_rows(statements: dict, data: dict) -> list:
         rows.append(_row("利息净收入占比", nis * _PCT, "%", "了解"))
 
     # 12. 每股净资产（银行口径）
-    shares = _v(data, "股本")
+    shares = _v(data, "股数") or _v(data, "股本")
     bvps = _ratio(equity, shares)
     if bvps is not None:
         note = "按平均股东权益计算" if not equity_single else ""

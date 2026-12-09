@@ -103,11 +103,11 @@ INDICATORS = [
     {"name": "市盈率(P/E)", "category": "市场价值", "importance": "核心",
      "formula": "每股市价 / 基本每股收益", "unit": "倍", "need": ["每股市价"]},
     {"name": "市净率(P/B)", "category": "市场价值", "importance": "核心",
-     "formula": "每股市价 / (归母所有者权益合计 / 股本)", "unit": "倍", "need": ["每股市价"]},
+     "formula": "每股市价 / (归母所有者权益合计 / 股数)", "unit": "倍", "need": ["每股市价"]},
     {"name": "市销率(P/S)", "category": "市场价值", "importance": "常用",
-     "formula": "每股市价 / (营业收入 / 股本)", "unit": "倍", "need": ["每股市价"]},
+     "formula": "每股市价 / (营业收入 / 股数)", "unit": "倍", "need": ["每股市价"]},
     {"name": "每股净资产", "category": "市场价值", "importance": "核心",
-     "formula": "归母所有者权益合计 / 股本", "unit": "元/股"},
+     "formula": "归母所有者权益合计 / 股数", "unit": "元/股"},
     {"name": "每股股利", "category": "市场价值", "importance": "常用",
      "formula": "每股股利", "unit": "元/股", "need": ["每股股利"]},
     {"name": "股利支付率", "category": "市场价值", "importance": "核心",
@@ -120,6 +120,27 @@ INDICATORS = [
 
 def _is_none(v) -> bool:
     return v is None or (isinstance(v, float) and pd.isna(v))
+
+
+def share_count(data: dict):
+    """估算总股本（股）：优先用「归母净利润 / 基本每股收益」反推。
+
+    报表中的「股本」是金额（元），仅当每股面值为 1 元时才等于股数；直接把它
+    当股数会让非 1 元面值公司的每股指标与市值系统性失真。返回 (股数, 说明)，
+    反推成功时说明为空，退回金额估算时给出面值假设提示。
+    """
+    profit = data.get("归母净利润")
+    if profit is None:
+        profit = data.get("净利润")
+    eps = data.get("基本每股收益")
+    if profit is not None and eps not in (None, 0):
+        shares = profit / eps
+        if shares > 0:
+            return shares, ""
+    amount = data.get("股本")
+    if amount:
+        return amount, "按股本金额估算（假设每股面值 1 元），非 1 元面值公司可能存在偏差"
+    return None, ""
 
 
 def build_data(statements: dict, extra: dict = None, approx: set = None) -> dict:
@@ -173,6 +194,11 @@ def build_data(statements: dict, extra: dict = None, approx: set = None) -> dict
     _apply_blank_accounts(statements, data)
     _resolve_revenue(data)
     _normalize_signs(data)
+    shares, share_note = share_count(data)
+    if shares:
+        data["股数"] = shares
+        if share_note:
+            data.setdefault("_notes", {})["股数"] = share_note
     return data
 
 
@@ -295,6 +321,12 @@ def compute_ratios(statements: dict, caliber="标准", extra: dict = None) -> pd
         revenue_note = (data.get("_notes") or {}).get("营业收入")
         if revenue_note and not note and "营业收入" in (formula or ""):
             note = revenue_note
+        share_note = (data.get("_notes") or {}).get("股数")
+        if share_note and not note and "股数" in (formula or ""):
+            note = share_note
+        elif (not note and "股数" in (formula or "")
+              and data.get("基本每股收益") not in (None, 0)):
+            note = "股数按归母净利润÷基本每股收益反推（加权平均口径）"
         if value is not None:
             value = value * scale
 

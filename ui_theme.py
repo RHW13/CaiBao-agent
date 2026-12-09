@@ -61,6 +61,29 @@ header[data-testid="stHeader"]{ background:transparent; }
   border:1px solid var(--line); border-radius:6px; padding:3px 9px;
 }
 
+/* ---------- 分析任务卡 / 数据质量条 ---------- */
+.cb-task-title{ font-size:15px; font-weight:700; color:var(--navy); margin:2px 0 4px; }
+.cb-task-desc{ font-size:12.5px; line-height:1.65; color:var(--muted); min-height:42px; }
+.cb-quality{
+  background:#fff; border:1px solid var(--line); border-radius:var(--radius);
+  padding:14px 18px; margin:10px 0 16px; box-shadow:0 4px 14px rgba(18,52,94,.04);
+}
+.cb-quality-head{ font-size:13px; font-weight:700; color:var(--navy); margin-bottom:8px; }
+.cb-quality-grid{ display:grid; grid-template-columns:repeat(6,1fr); gap:10px; }
+.cb-qitem{ border-left:2px solid var(--line); padding-left:10px; }
+.cb-qitem span{ display:block; font-size:11px; color:var(--muted); letter-spacing:.04em; }
+.cb-qitem b{ display:block; font-size:13px; color:var(--navy); margin-top:2px; }
+.cb-q-ok{ border-left-color:#2E8B57; }
+.cb-q-warn{ border-left-color:#C07A20; }
+.cb-q-bad{ border-left-color:#B03A3A; }
+.cb-guide{
+  border:1px solid #D8E4F3; border-left:4px solid var(--blue);
+  background:linear-gradient(180deg,#FFFFFF 0%,#F6FAFF 100%);
+  border-radius:10px; padding:14px 16px; margin:10px 0 14px;
+}
+@media (max-width:1100px){ .cb-quality-grid{ grid-template-columns:repeat(3,1fr); } }
+@media (max-width:700px){ .cb-quality-grid{ grid-template-columns:repeat(2,1fr); } }
+
 /* ---------- 落地页步骤卡 ---------- */
 .cb-steps{ display:grid; grid-template-columns:repeat(3,1fr); gap:16px; margin:6px 0 10px; }
 .cb-step{
@@ -103,6 +126,16 @@ div[data-testid="stMetricValue"]{
   font-weight:600; box-shadow:0 2px 8px rgba(18,52,94,.10);
 }
 .stTabs [data-baseweb="tab-highlight"], .stTabs [data-baseweb="tab-border"]{ display:none; }
+div[data-testid="stDataFrame"], div[data-testid="stTable"]{ overflow-x:auto; }
+
+@media (max-width:700px){
+  .block-container{ padding-left:1rem !important; padding-right:1rem !important; }
+  .stTabs [data-baseweb="tab-list"]{ flex-wrap:nowrap; }
+  .stTabs [data-baseweb="tab"]{ padding:0 10px; font-size:12.5px; }
+  .cb-quality{ padding:10px 12px; }
+  .cb-task-desc{ min-height:0; }
+  .cb-quality-head{ font-size:12px; }
+}
 
 /* ---------- 侧边栏 ---------- */
 section[data-testid="stSidebar"]{

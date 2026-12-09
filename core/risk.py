@@ -250,4 +250,62 @@ def scan_risks(pdf_data: dict, index=None, use_llm: bool = False) -> dict:
                 seen.add(key)
 
     signals.sort(key=lambda s: -LEVELS.get(s["等级"], 0))
-    return {"signals": signals, "checked": list(TYPE_KEYWORDS), "llm_note": note}
+    hits = {name: sum(1 for s in signals if s.get("类型") == name)
+            for name in TYPE_KEYWORDS}
+    scope = {
+        "pages": len(pdf_data.get("pages") or []),
+        "sections": ["审计报告", "财务报表附注", "公司治理"],
+        "keywords": {k: list(v) for k, v in TYPE_KEYWORDS.items()},
+        "hits": hits,
+    }
+    return {"signals": signals, "checked": list(TYPE_KEYWORDS),
+            "llm_note": note, "scope": scope}
+
+
+_ACCOUNTING_ITEMS = [
+    ("审计意见", ("审计意见",)),
+    ("会计政策/估计变更", ("会计政策变更",)),
+    ("关联交易/担保", ("关联交易",)),
+    ("商誉与减值", ("商誉",)),
+    ("股权质押", ("股权质押",)),
+    ("关键审计事项", ("关键审计事项",)),
+]
+
+
+def accounting_quality(signals: list, data: dict = None) -> list:
+    """把风险信号整理成“会计质量清单”。
+
+    未命中的项目明确写“未检索到相关披露”，不写成“无风险”；
+    非经常性损益按扣非/归母计算，数据缺失时标“数据缺失”。
+    """
+    data = data or {}
+    rows = []
+    for label, types in _ACCOUNTING_ITEMS:
+        hit = next((s for s in signals if s.get("类型") in types), None)
+        if hit:
+            quote = (hit.get("原文") or "").replace("\n", " ")[:120]
+            rows.append({
+                "项目": label, "状态": "已披露", "等级": hit.get("等级") or "提示",
+                "页码": hit.get("页码"), "说明": quote or hit.get("依据", ""),
+            })
+        else:
+            rows.append({
+                "项目": label, "状态": "未检索到相关披露", "等级": "—",
+                "页码": None, "说明": "本次规则检索未命中，请人工复核相关附注",
+            })
+    profit = data.get("归母净利润") or data.get("净利润")
+    deducted = data.get("扣除非经常性损益的净利润")
+    if profit is not None and profit > 0 and deducted is not None:
+        ratio = deducted / profit
+        rows.append({
+            "项目": "非经常性损益影响", "状态": "已披露",
+            "等级": "关注" if ratio < 0.8 else "提示", "页码": None,
+            "说明": f"扣非净利润/归母净利润 = {ratio:.1%}",
+        })
+    elif profit is not None and profit <= 0:
+        rows.append({"项目": "非经常性损益影响", "状态": "不适用", "等级": "—",
+                     "页码": None, "说明": "净利润为负，扣非占比不具解释意义"})
+    else:
+        rows.append({"项目": "非经常性损益影响", "状态": "数据缺失", "等级": "—",
+                     "页码": None, "说明": "未提取到扣非净利润或归母净利润"})
+    return rows

@@ -289,7 +289,7 @@ def _strip_disclosure(n: str) -> str:
                 return n[:i]
     return n
 # 行尾中文附注编号（如「营业成本四」中的「四」），仅在剥离后命中词典时才采用
-_NOTE_CN = re.compile(r"[一二三四五六七八九十]{1,2}$")
+_NOTE_CN = re.compile(r"[一二三四五六七八九十]{1,2}[.．、]?$")
 # 行尾「不适用」标记（表格单元格文字被并入科目名时出现）
 _NA_TAIL = re.compile(r"(?:不适用)+$")
 # 行尾附注编号（如 七、1、十九、3、10）

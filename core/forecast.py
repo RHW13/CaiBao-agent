@@ -5,7 +5,7 @@ DCF 以经营活动现金流净额近似 FCF，结果用于情景比较，不作
 """
 import pandas as pd
 
-from .ratios import build_data
+from .ratios import build_data, compute_ratios
 
 
 def _growth(cur, prev):
@@ -90,12 +90,14 @@ def dcf(pdf_data: dict, wacc: float = 0.10, terminal_growth: float = 0.03,
     debt = sum(data.get(k) or 0.0 for k in
                ("短期借款", "长期借款", "应付债券", "租赁负债"))
     equity = enterprise - debt + (data.get("货币资金") or 0.0)
-    shares = data.get("股本")
+    shares = data.get("股数") or data.get("股本")
     per_share = equity / shares if shares else None
 
     warnings = []
     applicable = True
     reason = ""
+    if (data.get("_notes") or {}).get("股数"):
+        warnings.append("未取到基本每股收益，股数按股本金额估算（假设每股面值 1 元）。")
     if base < 0:
         warnings.append("基期经营现金流为负，DCF 结果参考意义有限。")
         applicable, reason = False, "基期经营现金流为负"
@@ -115,3 +117,25 @@ def dcf(pdf_data: dict, wacc: float = 0.10, terminal_growth: float = 0.03,
         "growth_missing": growth_missing,
         "warning": "".join(warnings),
     }
+
+
+def valuation_summary(pdf_data: dict, price: float = None,
+                      dividend: float = None) -> dict:
+    """相对估值 + 绝对估值的情景汇总；不输出目标价或买卖建议。"""
+    dcf_result = dcf(pdf_data)
+    relative = {"pe": None, "pb": None, "ps": None}
+    notes = ["相对估值需结合行业、历史区间与盈利质量判断，不构成目标价。"]
+    if price:
+        extra = {"每股市价": price}
+        if dividend is not None:
+            extra["每股股利"] = dividend
+        ratios = compute_ratios(pdf_data, extra=extra).set_index("指标")["数值"]
+        for key, name in (("pe", "市盈率(P/E)"), ("pb", "市净率(P/B)"),
+                          ("ps", "市销率(P/S)")):
+            value = ratios.get(name)
+            relative[key] = None if value is None or pd.isna(value) else float(value)
+    else:
+        notes.append("未提供每股市价，相对估值暂不可计算。")
+    if not dcf_result.get("applicable", True):
+        notes.append(f"绝对估值 DCF 不适用：{dcf_result.get('reason') or '数据不足'}。")
+    return {"relative": relative, "dcf": dcf_result, "price": price, "notes": notes}

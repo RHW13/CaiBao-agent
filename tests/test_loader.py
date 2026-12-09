@@ -1,5 +1,6 @@
 """Day 1/9：PDF 解析与三表定位冒烟测试。"""
 import pytest
+from reportlab.pdfgen import canvas
 
 from core.pdf_loader import ParseError, _is_toc, detect_statement_pages, extract_pages
 
@@ -58,3 +59,41 @@ def test_non_pdf_content_rejected(tmp_path):
     fake.write_bytes(b"<html><body>not a pdf</body></html>")
     with pytest.raises(ParseError):
         extract_pages(str(fake))
+
+
+def test_corrupted_pdf_error_is_chinese(tmp_path):
+    """有 %PDF- 文件头但结构损坏时，底层英文异常应包装为中文提示。"""
+    bad = tmp_path / "bad.pdf"
+    bad.write_bytes(b"%PDF-1.4\nthis is not a valid pdf body")
+    with pytest.raises(ParseError) as exc:
+        extract_pages(str(bad))
+    assert "PDF 解析失败" in str(exc.value)
+    assert "No /Root object" not in str(exc.value)
+
+
+def test_scanned_pdf_rejected_with_ocr_hint(tmp_path):
+    """无文字层（只有图形）的 PDF 应明确提示扫描件/OCR，而不是静默返回空页。"""
+    path = tmp_path / "scan.pdf"
+    c = canvas.Canvas(str(path))
+    for _ in range(2):
+        c.rect(50, 50, 400, 600, fill=1)
+        c.showPage()
+    c.save()
+    with pytest.raises(ParseError) as exc:
+        extract_pages(str(path))
+    assert "扫描件" in str(exc.value)
+    assert "OCR" in str(exc.value)
+
+
+def test_extract_pages_progress_callback(tmp_path):
+    """逐页解析应回调进度，最后一页为 total/total。"""
+    path = tmp_path / "text.pdf"
+    c = canvas.Canvas(str(path))
+    for i in range(3):
+        c.drawString(72, 720, f"Financial report page {i + 1} " + "data " * 10)
+        c.showPage()
+    c.save()
+    seen = []
+    pages = extract_pages(str(path), progress_cb=lambda done, total: seen.append((done, total)))
+    assert len(pages) == 3
+    assert seen[-1] == (3, 3)

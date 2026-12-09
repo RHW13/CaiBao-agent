@@ -12,6 +12,7 @@ from xml.sax.saxutils import escape
 import pandas as pd
 
 from . import config
+from .adapt import adaptation
 from .attribution import dupont_attribution, gross_margin_breakdown, mdna_evidence
 from .benchmark import compare
 from .forecast import dcf, forecast
@@ -41,12 +42,19 @@ def _amt(v):
     return "—" if v is None else f"{v / 1e8:.2f} 亿元"
 
 
+def _score_line(total, applicable: bool) -> str:
+    """金融企业不适用工商企业五维评分，避免 0 分造成误导。"""
+    return f"{total:.1f} / 100（{grade(total)}）" if applicable else "不适用（金融企业）"
+
+
 def assemble(data: dict, results: dict = None, extra: dict = None, index=None,
              use_llm: bool = True, caliber=None) -> dict:
     """汇编底稿。results 为多公司对比（{公司名: pdf_data}，≥2 家时生成对标章节）。"""
     meta = data.get("meta", {})
     data_map = build_data(data, extra)
     ratios = compute_ratios(data, caliber=caliber, extra=extra)
+    adapt = adaptation(data)
+    applicable = adapt["five_dim_applicable"]
     dims, dim_detail = five_dimension_scores(data_map)
     total = round(sum(dims.values()), 1)
     panel = trend_panel(data)
@@ -55,6 +63,12 @@ def assemble(data: dict, results: dict = None, extra: dict = None, index=None,
     margin = gross_margin_breakdown(data)
     fc = forecast(data)
     val = dcf(data)
+    if not adapt["dcf_applicable"]:
+        val = {**val, "applicable": False,
+               "reason": val.get("reason") or "金融企业不适用经营现金流 DCF"}
+    altman = altman_z(data_map)
+    if not applicable:
+        altman = {**altman, "zone": "不适用", "model": "不适用（金融企业）"}
 
     bench = None
     if results and len(results) >= 2:
@@ -65,8 +79,10 @@ def assemble(data: dict, results: dict = None, extra: dict = None, index=None,
         "公司概览": {
             "公司": meta.get("company") or "未识别公司",
             "报告期": f"{meta.get('year') or ''} {meta.get('period') or '年度报告'}".strip(),
-            "五维评分": f"{total:.1f} / 100（{grade(total)}）",
+            "五维评分": _score_line(total, applicable),
             "预警等级": f"{panel['level']}（{panel['score']} 分）",
+            "报表单位": adapt["unit"] + ("（未识别，按元处理）"
+                                     if adapt["unit_assumed"] else ""),
             "生成日期": date.today().isoformat(),
         },
         "财务体检": {
@@ -74,16 +90,19 @@ def assemble(data: dict, results: dict = None, extra: dict = None, index=None,
             "五维": dims,
             "五维明细": dim_detail,
             "总分": total,
-            "等级": grade(total),
+            "等级": grade(total) if applicable else "不适用",
+            "适用": applicable,
+            "行业类型": adapt["financial_type"] or "通用",
             "杜邦": dupont,
             "毛利率": margin,
-            "AltmanZ": altman_z(data_map),
+            "AltmanZ": altman,
             "F分数": f_score(data_map),
         },
         "风险清单": risks,
         "拐点信号": panel,
         "对标": bench,
-        "估值": {"预测": fc["rows"], "DCF": val},
+        "估值": {"预测": fc["rows"], "DCF": val,
+                "预测预警": fc.get("warnings") or []},
         "结论": [],
         "跟踪清单": [],
     }
@@ -109,22 +128,25 @@ def assemble(data: dict, results: dict = None, extra: dict = None, index=None,
 
 def _derived_metrics(data_map: dict, extra: dict) -> dict:
     """从底稿数值推导每股/估值指标，供投研报告引用；无输入时对应项为 None。"""
-    shares = data_map.get("股本")
-    profit = data_map.get("净利润")
-    equity = data_map.get("所有者权益合计")
+    shares = data_map.get("股数") or data_map.get("股本")
+    profit = data_map.get("归母净利润") or data_map.get("净利润")
+    equity = data_map.get("归母所有者权益合计") or data_map.get("所有者权益合计")
     price = extra.get("每股市价")
     debt_keys = ("短期借款", "长期借款", "应付债券", "租赁负债")
     debts = [data_map.get(k) for k in debt_keys if data_map.get(k) is not None]
     market_cap = price * shares if price and shares else None
-    eps = profit / shares if profit is not None and shares else None
+    # 报表披露的基本每股收益最权威；缺失时才用归母净利润 / 股数估算
+    eps = data_map.get("基本每股收益")
+    if eps is None and profit is not None and shares:
+        eps = profit / shares
     bps = equity / shares if equity is not None and shares else None
     return {
         "每股收益": eps,
         "每股净资产": bps,
         "总股本": shares,
         "市值": market_cap,
-        "市盈率": market_cap / profit if market_cap and profit else None,
-        "市净率": market_cap / equity if market_cap and equity else None,
+        "市盈率": price / eps if price and eps else None,
+        "市净率": price / bps if price and bps else None,
         "有息负债": sum(debts) if debts else None,
     }
 
@@ -135,10 +157,14 @@ def _facts(draft: dict) -> str:
     health = draft["财务体检"]
     panel = draft["拐点信号"]
     risks = draft["风险清单"]
+    if health.get("适用", True):
+        score_text = (f"五维评分 {health['总分']:.1f} 分，等级 {health['等级']}；"
+                      + "；".join(f"{k} {v:.1f}" for k, v in health["五维"].items()) + "。")
+    else:
+        score_text = "五维评分不适用（金融企业），已停用工商企业评分模型。"
     lines = [
         f"公司：{overview['公司']}；报告期：{overview['报告期']}。",
-        f"五维评分 {health['总分']:.1f} 分，等级 {health['等级']}；"
-        + "；".join(f"{k} {v:.1f}" for k, v in health["五维"].items()) + "。",
+        score_text,
         f"拐点预警 {panel['level']}，预警分 {panel['score']}，"
         f"触发信号 {sum(1 for s in panel['signals'] if s['触发'])} 条。",
         f"风险信号共 {len(risks)} 条，其中高风险 {sum(1 for r in risks if r['等级'] == '高危')} 条。",
@@ -169,11 +195,15 @@ def _numbers(text: str) -> set:
 def _rule_bullets(draft: dict) -> list:
     health, panel, risks = draft["财务体检"], draft["拐点信号"], draft["风险清单"]
     bullets = []
-    low_dim = min(health["五维"], key=health["五维"].get) if health["五维"] else None
-    bullets.append(
-        f"五维综合评分 {health['总分']:.1f} 分（{health['等级']}），"
-        + (f"其中 {low_dim} 维度得分最低（{health['五维'][low_dim]:.1f} 分）。" if low_dim else "。")
-    )
+    if health.get("适用", True):
+        low_dim = min(health["五维"], key=health["五维"].get) if health["五维"] else None
+        bullets.append(
+            f"五维综合评分 {health['总分']:.1f} 分（{health['等级']}），"
+            + (f"其中 {low_dim} 维度得分最低（{health['五维'][low_dim]:.1f} 分）。"
+               if low_dim else "。")
+        )
+    else:
+        bullets.append("金融企业报表不适用工商企业五维评分与 Altman Z，相关结论已停用。")
     fired = [s for s in panel["signals"] if s["触发"]]
     bullets.append(
         f"拐点预警等级 {panel['level']}（{panel['score']} 分），触发 {len(fired)} 条背离信号"
@@ -264,9 +294,10 @@ def to_markdown(draft: dict, chapters: list = None) -> str:
             out += [f"- {k}：{v}" for k, v in draft['公司概览'].items()]
         elif ch == "财务体检":
             health = draft["财务体检"]
-            out.append(f"五维评分 **{health['总分']:.1f} / 100（{health['等级']}）**")
-            out.append(_md_table(pd.DataFrame(
-                [{"维度": k, "得分": v} for k, v in health["五维"].items()])))
+            out.append(f"五维评分 **{_score_line(health['总分'], health.get('适用', True))}**")
+            if health.get("适用", True):
+                out.append(_md_table(pd.DataFrame(
+                    [{"维度": k, "得分": v} for k, v in health["五维"].items()])))
             out.append("")
             out.append(_md_table(health["比率"][["指标", "数值", "单位", "备注"]]))
         elif ch == "风险清单":
@@ -335,9 +366,11 @@ def to_docx(draft: dict, chapters: list = None) -> bytes:
                 doc.add_paragraph(f"{k}：{v}", style="List Bullet")
         elif ch == "财务体检":
             health = draft["财务体检"]
-            doc.add_paragraph(f"五维评分：{health['总分']:.1f} / 100（{health['等级']}）")
-            _docx_table(doc, pd.DataFrame(
-                [{"维度": k, "得分": v} for k, v in health["五维"].items()]))
+            doc.add_paragraph(
+                f"五维评分：{_score_line(health['总分'], health.get('适用', True))}")
+            if health.get("适用", True):
+                _docx_table(doc, pd.DataFrame(
+                    [{"维度": k, "得分": v} for k, v in health["五维"].items()]))
             doc.add_paragraph("")
             _docx_table(doc, health["比率"][["指标", "数值", "单位", "备注"]])
         elif ch == "风险清单":
@@ -419,10 +452,12 @@ def to_pdf(draft: dict, chapters: list = None) -> bytes:
         elif ch == "财务体检":
             health = draft["财务体检"]
             story.append(Paragraph(
-                escape(f"五维评分：{health['总分']:.1f} / 100（{health['等级']}）"), body))
-            story.append(tbl(pd.DataFrame(
-                [{"维度": k, "得分": v} for k, v in health["五维"].items()]),
-                [4 * cm, 4 * cm]))
+                escape(f"五维评分：{_score_line(health['总分'], health.get('适用', True))}"),
+                body))
+            if health.get("适用", True):
+                story.append(tbl(pd.DataFrame(
+                    [{"维度": k, "得分": v} for k, v in health["五维"].items()]),
+                    [4 * cm, 4 * cm]))
             story.append(Spacer(1, 6))
             story.append(tbl(health["比率"][["指标", "数值", "单位", "备注"]],
                              [6 * cm, 3 * cm, 2 * cm, 6 * cm]))

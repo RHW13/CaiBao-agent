@@ -28,30 +28,48 @@ def _validate(path: str) -> None:
         raise ParseError("文件内容不是有效的 PDF（缺少 %PDF- 文件头），请确认文件类型后重新上传。")
 
 
-def extract_pages(path: str) -> list:
-    """逐页提取词条（含坐标），返回 [{page, words, text}]。"""
+def extract_pages(path: str, progress_cb=None) -> list:
+    """逐页提取词条（含坐标），返回 [{page, words, text}]。
+
+    progress_cb(done, total) 可选，用于大文件解析进度；回调异常不影响解析。
+    """
     _validate(path)
     pages = []
-    with pdfplumber.open(path) as pdf:
-        for i, page in enumerate(pdf.pages):
-            words = []
-            for w in page.extract_words():
-                words.append(
-                    {
-                        "text": w["text"],
-                        "x0": w["x0"],
-                        "x1": w["x1"],
-                        "top": w["top"],
-                        "bottom": w["bottom"],
-                    }
-                )
-            text = "".join(w["text"] for w in words)
-            pages.append({"page": i + 1, "words": words, "text": text})
+    try:
+        with pdfplumber.open(path) as pdf:
+            total = len(pdf.pages)
+            for i, page in enumerate(pdf.pages):
+                words = []
+                for w in page.extract_words():
+                    words.append(
+                        {
+                            "text": w["text"],
+                            "x0": w["x0"],
+                            "x1": w["x1"],
+                            "top": w["top"],
+                            "bottom": w["bottom"],
+                        }
+                    )
+                text = "".join(w["text"] for w in words)
+                pages.append({"page": i + 1, "words": words, "text": text})
+                if progress_cb is not None:
+                    try:
+                        progress_cb(i + 1, total)
+                    except Exception:
+                        pass          # 进度展示失败不应中断解析
+    except ParseError:
+        raise
+    except Exception as exc:      # pdfminer 的英文异常统一包装为中文提示
+        raise ParseError("PDF 解析失败：文件可能已损坏、加密或格式不兼容，"
+                         "请重新导出后上传。") from exc
     if not pages:
         raise ParseError("PDF 无任何页面，无法解析。")
     total_chars = sum(len(p["text"]) for p in pages)
-    if total_chars < 100:
-        raise ParseError("该 PDF 疑似扫描件（无文字层），无法解析。请提供电子版年报（有文字层）。")
+    # 扫描件通常整份都没有文字层；按页均字符判断，避免把“页数很多但正文极少”的
+    # 异常文件当作有效财报继续算出一堆空指标。
+    if total_chars < 100 or total_chars / len(pages) < 20:
+        raise ParseError("该 PDF 疑似扫描件（无文字层），无法解析。"
+                         "请上传电子版年报（有文字层），或先 OCR 后再上传。")
     return pages
 
 

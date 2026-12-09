@@ -12,12 +12,14 @@ import unicodedata
 from collections import OrderedDict
 
 from . import config
-from .attribution import dupont_attribution, gross_margin_breakdown, mdna_evidence
+from .attribution import (_looks_noisy, _sentence_snippet, dupont_attribution,
+                          gross_margin_breakdown, mdna_evidence)
 from .evidence import indicator_evidence
 from . import disclosure
 from .notes_scan import build_notes, pages_fingerprint
 from .pdf_index import build_index
 from .ratios import build_data, compute_ratios
+from .statements import cluster_rows
 
 _RATIO_ALIASES = {
     "流动比率": "流动比率", "速动比率": "速动比率", "现金比率": "现金比率",
@@ -235,7 +237,12 @@ def _answer_ratio(name: str, pdf_data: dict, index, question: str,
             citations.append({"page": page, "snippet": f"{item['科目']}：{item['text']}"})
 
     answer = f"{name} = {_fmt_value(value, record['单位'])}"
-    if record["口径"] != "标准":
+    avg_sensitive = {"净资产收益率(ROE)", "总资产净利率(ROA)",
+                     "存货周转率", "应收账款周转率", "总资产周转率"}
+    if name in avg_sensitive:
+        label = "期末口径" if record["口径"] == "标准" else "平均口径"
+        answer += f"（{label}，与年报披露值可能存在差异）"
+    elif record["口径"] != "标准":
         answer += f"（{record['口径']}口径）"
     answer += "。"
 
@@ -381,6 +388,9 @@ def _retrieve_scored(question: str, pdf_data: dict, limit: int = 4):
 
     if any(w in q for w in ("风险", "诉讼", "担保", "质押", "不确定")):
         sections = ["风险因素", "管理层讨论与分析"]
+    elif any(w in q for w in ("董事长", "总经理", "法定代表人", "董事会秘书",
+                              "董秘", "总裁", "董事")):
+        sections = ["董事、监事、高级管理人员", "公司治理"]
     elif any(w in q for w in ("经营", "业务", "原因", "为什么", "发展", "战略")):
         sections = ["管理层讨论与分析"]
     else:
@@ -395,8 +405,82 @@ def _retrieve_scored(question: str, pdf_data: dict, limit: int = 4):
     if not hits:
         hits = notes.search_ranked(keywords, None, limit, phrases=phrases)
 
-    top = hits[0]["score"] if hits else 0.0
-    return [{"page": h["page"], "snippet": h["snippet"]} for h in hits[:limit]], top
+    # 风险题改走风险章节锚点，避免用业务描述或附注金融工具风险充数
+    if any(w in q for w in ("风险", "诉讼", "担保", "质押", "不确定")):
+        anchors = ["可能面临的风险", "可能面对的风险", "风险及应对措施",
+                   "风险因素", "重大风险提示", "市场风险", "投资风险"]
+        # 风险章节可能位于财务报表之后，不能套用“报表起始页之前”的过滤。
+        risk_hits = notes.search_ranked(anchors, None, limit * 4)
+        if risk_hits:
+            hits = risk_hits
+
+    # 清理命中：按句截取、过滤勾选表/表格碎片，并去重
+    is_risk = any(w in q for w in ("风险", "诉讼", "担保", "质押", "不确定"))
+
+    def trim_risk(text: str) -> str:
+        sec = re.search(r"[一二三四五六七八九十]+、[^。\n]{0,24}"
+                        r"(?:风险|风险因素|风险提示)", text)
+        if sec and sec.start() > 0:
+            text = text[sec.start():]
+        # 风险章节常带“√适用 □不适用”勾选项，去掉后再做噪声判定。
+        return re.sub(r"[√□]\s*(?:不)?适用", "", text)
+
+    def risk_noise(text: str) -> bool:
+        """过滤封面免责声明与以金额数字开头的表格残片。"""
+        if "前瞻性陈述" in text and "不构成" in text:
+            return True
+        head = text.lstrip()
+        return bool(head) and not re.match(r"[\u4e00-\u9fa5（(【\[]", head[0]) \
+            and bool(re.search(r"\d", text))
+
+    cleaned, seen = [], set()
+    for h in hits:
+        keyword = next((k for k in keywords + phrases
+                        if k in (h.get("snippet") or "")), None)
+        snippet = (_sentence_snippet(notes.page_text(h["page"]), keyword)
+                   if keyword else (h.get("snippet") or ""))
+        if not snippet:
+            continue
+        if is_risk:
+            snippet = trim_risk(snippet)
+            if risk_noise(snippet):
+                continue
+            if not any(k in snippet for k in
+                       ("风险", "诉讼", "担保", "质押", "不确定")):
+                continue
+        if _looks_noisy(snippet):
+            continue
+        # 封面/目录里的“重大风险提示，详见后文”只是指针，不能当作风险内容。
+        if (len(snippet) < 300 and any(k in snippet for k in
+                                       ("敬请查阅", "敬请参阅", "详见本报告",
+                                        "参见本报告"))):
+            continue
+        key = re.sub(r"\s", "", snippet)[:40]
+        if key in seen:
+            continue
+        seen.add(key)
+        cleaned.append({"page": h["page"], "snippet": snippet, "score": h["score"]})
+    if not cleaned and is_risk:
+        # 检索排序被封面/目录占满时，直接按风险章节锚点逐页兜底。
+        for page in (pdf_data.get("pages") or [])[4:]:
+            text = notes.page_text(page.get("page")) or ""
+            for anchor in anchors:
+                if anchor not in text:
+                    continue
+                snippet = trim_risk(_sentence_snippet(text, anchor) or "")
+                if (not snippet or _looks_noisy(snippet) or risk_noise(snippet)
+                        or (len(snippet) < 300 and any(k in snippet for k in
+                                                       ("敬请查阅", "敬请参阅", "详见本报告",
+                                                        "参见本报告")))):
+                    continue
+                cleaned.append({"page": page.get("page"), "snippet": snippet,
+                                "score": 5.0})
+                break
+            if len(cleaned) >= limit:
+                break
+    top = cleaned[0]["score"] if cleaned else 0.0
+    return [{"page": h["page"], "snippet": h["snippet"]}
+            for h in cleaned[:limit]], top
 
 
 def retrieve(question: str, pdf_data: dict, limit: int = 4) -> list:
@@ -524,8 +608,17 @@ def llm_stream(question: str, citations: list):
 
 
 def _extractive(citations: list) -> str:
-    lines = [f"- {c['snippet']} [第{c['page']}页]" for c in citations]
-    return "资料中与问题相关的原文如下：\n" + "\n".join(lines)
+    """原文摘录：按句截断，避免把表格碎片整段倾倒给用户。"""
+    lines = []
+    for c in citations[:3]:
+        snippet = (c.get("snippet") or "").strip()
+        if len(snippet) > 150:
+            cut = snippet.rfind("。", 0, 150)
+            snippet = (snippet[:cut + 1] if cut > 60
+                       else snippet[:140].rstrip("，、；") + "……")
+        lines.append(f"- {snippet} [第{c['page']}页]")
+    return ("资料中与问题相关的原文如下（供核对，未必直接回答）：\n"
+            + "\n".join(lines))
 
 
 def _citations_for(index, names: list, limit: int = 4) -> list:
@@ -544,8 +637,57 @@ def _citations_for(index, names: list, limit: int = 4) -> list:
 
 
 def _answer_attribution(question: str, pdf_data: dict, index):
-    """原因类问题：先给系统计算推断，再附公司解释原文。"""
+    """原因类问题：先核对前提，再给系统计算推断与公司解释原文。"""
     q = _norm(question)
+    # 前提校验：问“为什么下降”但实际并未下降时，先纠正，避免顺着错误前提解释
+    if any(w in q for w in ("下降", "下滑", "减少", "转亏")):
+        data = _flat_data(pdf_data)
+        for name in ("净利润", "营业收入"):
+            if name not in q:
+                continue
+            cur, prev = data.get(name), data.get(name + "_上期")
+            if cur is None or prev is None or cur < prev:
+                continue
+            growth = (cur - prev) / abs(prev) if prev else None
+            trend = "增长" if prev > 0 else "减亏"
+            text = (f"前提核对：年报显示{name}本期 {cur:,.2f} 元，上期 {prev:,.2f} 元"
+                    + (f"，同比{trend} {growth:+.2%}" if growth is not None else "")
+                    + "，并未下降。请确认问题前提，或改问变动原因。")
+            citations = _citations_for(index, [name])
+            if citations:
+                text += "来源 " + "、".join(f"[第{c['page']}页]" for c in citations) + "。"
+            return {"route": "account", "answer": text, "citations": citations,
+                    "confidence": 1.0, "basis": "前提校验"}
+    if "净利润" in q:
+        data = _flat_data(pdf_data)
+        cur, prev = data.get("净利润"), data.get("净利润_上期")
+        if cur is None or prev is None:
+            return None
+        growth = (cur - prev) / abs(prev) if prev else None
+        parts = [f"计算推断：净利润 {prev:,.2f} 元 → {cur:,.2f} 元"
+                 + (f"（{growth:+.2%}）" if growth is not None else "") + "。"]
+        if prev > 0 and cur < 0:
+            parts.append("由盈转亏，需重点关注收入下滑、毛利率变化与减值/费用计提。")
+        elif cur < prev:
+            parts.append("利润同比下降，需结合收入、毛利率与期间费用变化判断主因。")
+        citations = _citations_for(index, ["净利润", "营业收入", "营业成本"])
+        evidence = mdna_evidence(
+            pdf_data, keywords=["净利润", "亏损", "毛利", "费用", "成本"], limit=2)
+        # 只保留真正谈利润/成本费用的段落，避免把行业概况当成利润变动解释
+        evidence = [e for e in evidence if any(
+            k in (e.get("snippet") or "") for k in
+            ("净利润", "亏损", "毛利", "营业成本", "期间费用",
+             "销售费用", "管理费用", "研发费用", "财务费用"))]
+        if evidence:
+            parts.append("公司解释（原文摘录）：" + " ".join(
+                f"{e['snippet'].lstrip('。；，、 ')} [第{e['page']}页]" for e in evidence))
+            citations += [{"page": e["page"], "snippet": e["snippet"]} for e in evidence]
+        answer = " ".join(parts)
+        if citations:
+            answer += " 来源 " + "、".join(f"[第{c['page']}页]" for c in citations[:4]) + "。"
+        return {"route": "attribution", "answer": answer, "citations": citations,
+                "confidence": 0.9, "basis": "计算推断 + 原文摘录"}
+
     if "毛利率" in q:
         margin = gross_margin_breakdown(pdf_data)
         if not margin["ok"]:
@@ -753,7 +895,7 @@ def _disclosure_answer(q: str, pdf_data: dict, data: dict, index):
             answer = (f"分红方案：每 10 股派发现金红利 {info['per_ten']:.2f} 元（含税），"
                       f"折合每股 {info['dps']:.4f} 元。")
             if info["payout"] is not None:
-                answer += f"按归母净利润与股本测算，股利支付率约 {info['payout']:.2%}。"
+                answer += f"按归母净利润与总股本测算，股利支付率约 {info['payout']:.2%}。"
             if "股息率" in q:
                 answer += "股息率＝每股股利 ÷ 当前股价，需先补充股价后计算。"
             return {"route": "disclosure", "answer": answer,
@@ -867,6 +1009,125 @@ def _compound_answer(q: str, pdf_data: dict, data: dict, index):
     return None
 
 
+_MGMT_ROLES = ("副董事长", "董事长", "总经理", "总裁", "法定代表人", "董事会秘书", "董秘")
+_MGMT_BAD = {"姓名", "性别", "职务", "任期", "情况", "简历", "年龄", "议案",
+             "等职", "等职务", "先生", "女士", "董事长", "总经理",
+             "特别助理", "助理", "秘书", "代表", "负责人"}
+_MGMT_PREFIX = ("实际控制人", "控股股东", "公司", "现任", "拟任", "人", "由", "为",
+                "是", "系", "的", "等", "以", "首")
+
+
+def _clean_mgmt_name(name: str) -> str:
+    """去掉姓名前误粘的“人/由/为/的”等函数字，过滤职务词。"""
+    name = (name or "").strip()
+    changed = True
+    while changed:
+        changed = False
+        for prefix in _MGMT_PREFIX:
+            if name.startswith(prefix) and len(name) > len(prefix):
+                name = name[len(prefix):]
+                changed = True
+    if (len(name) < 2 or len(name) > 4 or name in _MGMT_BAD
+            or any(k in name for k in ("董事", "经理", "总裁", "秘书",
+                                       "先生", "女士", "议案", "职",
+                                       "助理", "代表", "负责人"))):
+        return ""
+    return name if re.fullmatch(r"[\u4e00-\u9fa5]{2,4}", name) else ""
+
+
+def _table_manager_name(page: dict, role: str):
+    """从薪酬/任职表格中按行取「姓名 性别 年龄 职务」结构里的姓名。
+
+    整页纯文本会把相邻单元格直接拼接（如“获报酬冯建方男53董事长”），
+    按字符正则容易把前一个单元格的尾字并入姓名；这里改用词条坐标分行，
+    取性别词前一个完整单元格作为姓名。
+    """
+    bad = {"姓名", "性别", "年龄", "职务", "任职", "状态", "报酬", "总额",
+           "董事长", "副董事长", "总经理", "总裁", "董事", "监事", "秘书"}
+    rows = [sorted(row, key=lambda w: w["x0"])
+            for row in cluster_rows(page.get("words") or [])]
+    rows.sort(key=lambda row: min(w["top"] for w in row))
+    prev_texts = []
+    for words in rows:
+        texts = [w["text"].strip() for w in words]
+        # 职务单元格与姓名单元格可能不在同一视觉行（如“董事长兼总经理、”
+        # 单独占上一行，姓名与性别在下一行），需允许上一行提供职务。
+        if not (any(role in t for t in texts) or any(role in t for t in prev_texts)):
+            prev_texts = texts
+            continue
+        for i, token in enumerate(texts):
+            if token not in ("男", "女") or i == 0:
+                continue
+            # 姓名通常在性别列之前、职务列之前；不能只取紧邻性别的词，
+            # 否则“马瑞敏 董事长、总经理 女”会被误取成“总经理”。
+            for name in reversed(texts[:i]):
+                if not re.fullmatch(r"[\u4e00-\u9fa5]{2,4}", name):
+                    continue
+                if name in bad or any(k in name for k in ("董事", "经理", "总裁", "秘书")):
+                    continue
+                return name
+        prev_texts = texts
+    return None
+
+
+def _answer_management(question: str, pdf_data: dict):
+    """管理层姓名题：从公司治理章节按“职务+姓名”模式抽取，避免模板段落干扰。"""
+    q = _norm(question)
+    if _is_numeric(q):
+        return None
+    if not any(w in q for w in ("姓名", "是谁", "叫什么", "何人", "哪位")):
+        return None
+    role = next((r for r in _MGMT_ROLES if r in q), None)
+    if not role:
+        return None
+    if role == "董事长" and "副董事长" in q:
+        role = "副董事长"
+
+    notes = build_notes(pdf_data.get("pages") or [])
+    hits = notes.search([role], sections=["董事、监事、高级管理人员", "公司治理"], limit=5)
+    if not hits:
+        hits = notes.search([role], limit=5)
+    pattern = re.compile(role + r"[：:为\s]*([\u4e00-\u9fa5]{2,4})(?![一-龥])")
+    pre_pattern = re.compile(
+        r"([\u4e00-\u9fa5]{2,4})(?:先生|女士)?(?:现)?(?:同时)?担任(?:公司)?"
+        + role)
+    for hit in hits:
+        text = notes.page_text(hit["page"])
+        match = pre_pattern.search(text) or pattern.search(text)
+        if not match:
+            continue
+        name = _clean_mgmt_name(match.group(1))
+        if not name:
+            continue
+        snippet = _sentence_snippet(text, role) or text[:120]
+        return {"route": "text", "answer": f"{role}：{name} [第{hit['page']}页]",
+                "citations": [{"page": hit["page"], "snippet": snippet}],
+                "confidence": 0.9, "basis": "公司治理章节原文抽取"}
+
+    # 兜底：直接逐页匹配“职务 + 姓名”，跳过目录与致辞
+    direct = re.compile(r"(?<!副)" + role
+                        + r"[：:为\s]*([\u4e00-\u9fa5]{2,4}?)(?:先生|女士|同志)?"
+                          r"(?=[\s，。；、,.;]|$)")
+    for page in (pdf_data.get("pages") or [])[5:150]:
+        text = page.get("text") or ""
+        match = pre_pattern.search(text) or direct.search(text)
+        # 正则可能把“董事长兼总经理、牛斌”里的“兼总经理”误当姓名，
+        # 清洗失败时改用表格词条定位姓名单元格。
+        name = (_clean_mgmt_name(match.group(1)) if match else "") \
+            or _clean_mgmt_name(_table_manager_name(page, role))
+        if not name:
+            continue
+        page_no = page.get("page")
+        snippet = _sentence_snippet(page.get("text") or "", role) or ""
+        return {"route": "text", "answer": f"{role}：{name} [第{page_no}页]",
+                "citations": [{"page": page_no, "snippet": snippet}],
+                "confidence": 0.85, "basis": "原文逐页匹配"}
+    return {"route": "refuse",
+            "answer": f"资料中未找到关于{role}姓名的明确披露，"
+                      "建议查阅「董事、监事、高级管理人员」章节。",
+            "citations": [], "confidence": 0.3, "basis": "管理层信息未披露"}
+
+
 # ---------------- 多轮指代 ----------------
 
 
@@ -969,12 +1230,20 @@ def answer(question: str, pdf_data: dict, index=None, use_llm: bool = True,
         if special:
             return special
 
+    management = _answer_management(question, pdf_data)
+    if management:
+        return management
+
     citations, top = _retrieve_scored(question, pdf_data)
     related = _is_finance_related(q)
-    if not citations:
-        return _refuse(question) if related else _refuse_offtopic()
-    if not related and top < 3:
+    if not related:
+        # 与财报无关的问题即使检索到零散词句也不回答，避免“量子力学”等被强行引用。
         return _refuse_offtopic()
+    if not citations:
+        return _refuse(question)
+    if top < 3:
+        # 财报相关但检索置信度不足：按“未找到依据”处理，不能误报为无关问题。
+        return _refuse(question)
 
     weight = 0.55 + 0.35 * min(top / 12.0, 1.0)
     if use_llm:

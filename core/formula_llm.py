@@ -164,11 +164,16 @@ def nl_to_ast(text: str) -> dict:
             return result
 
     # 2) 显式公式（含等号或除号）本地解析
-    if "=" in t or "＝" in t or "/" in t:
+    has_assign = "=" in t or "＝" in t
+    if has_assign or "/" in t:
         candidate = _apply_avg_map(_extract_formula(t))
         ast_node = _parse_local(candidate)
         if ast_node is not None:
             result.update(ast=ast_node, formula=candidate, hint="（本地公式解析）")
+            return result
+        # 显式公式语法错误时不再交给 LLM 猜测，避免把残缺公式解释成某个科目值
+        if has_assign:
+            result["hint"] = "公式语法错误，请检查括号与运算符。"
             return result
 
     # 3) 非公式/非财务输入直接拒识，不调用 LLM

@@ -156,6 +156,21 @@ def test_formula_rules_first_without_llm(monkeypatch):
     assert rejected["ast"] is None
     assert "无法识别" in rejected["hint"]
 
+    # 显式公式语法残缺时直接提示错误，不交给 LLM 猜测成科目值
+    bad = nl_to_ast("测试 = 营业收入 +")
+    assert bad["ast"] is None
+    assert "语法错误" in bad["hint"]
+
+
+def test_net_profit_attribution(pdf_data, index, monkeypatch):
+    """净利润下降类问题应给出确定性同比变化，不得误判为无关问题。"""
+    import core.qa as qa_mod
+    monkeypatch.setattr(qa_mod, "_flat_data",
+                        lambda _: {"净利润": 50.0, "净利润_上期": 100.0})
+    result = answer("净利润下降的原因是什么？", pdf_data, index=index, use_llm=False)
+    assert result["route"] == "attribution"
+    assert "-50.00%" in result["answer"]
+
 
 def test_benchmark_passes_caliber(monkeypatch, pdf_data):
     seen = {}

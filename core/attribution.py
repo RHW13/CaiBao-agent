@@ -39,6 +39,64 @@ def dupont_attribution(pdf_data: dict) -> dict:
     }
 
 
+def palepu_attribution(pdf_data: dict) -> dict:
+    """帕利普五因素分解：税负 × 利息负担 × 营业利润率 × 周转率 × 权益乘数。
+
+    与杜邦三因素同源，但把“净利率”进一步拆成税负、利息与经营利润率，
+    用于解释 ROE 变化来自税务、融资成本还是经营效率。
+    """
+    data = build_data(pdf_data)
+    interest = abs(data.get("利息费用") or 0.0)
+    revenue, revenue0 = data.get("营业收入"), data.get("营业收入_上期")
+    profit, profit0 = data.get("净利润"), data.get("净利润_上期")
+    pretax, pretax0 = data.get("利润总额"), data.get("利润总额_上期")
+    assets = data.get("资产总计_平均") or data.get("资产总计")
+    assets0 = data.get("资产总计_上期")
+    equity = data.get("所有者权益合计_平均") or data.get("所有者权益合计")
+    equity0 = data.get("所有者权益合计_上期")
+
+    def div(a, b):
+        return None if a is None or b in (None, 0) else a / b
+
+    ebit, ebit0 = (pretax + interest if pretax is not None else None,
+                   pretax0 + interest if pretax0 is not None else None)
+    prev_factors = [
+        ("税负效应", div(profit0, pretax0)),
+        ("利息负担", div(pretax0, ebit0)),
+        ("营业利润率", div(ebit0, revenue0)),
+        ("总资产周转率", div(revenue0, assets0)),
+        ("权益乘数", div(assets0, equity0)),
+    ]
+    cur_factors = [
+        ("税负效应", div(profit, pretax)),
+        ("利息负担", div(pretax, ebit)),
+        ("营业利润率", div(ebit, revenue)),
+        ("总资产周转率", div(revenue, assets)),
+        ("权益乘数", div(assets, equity)),
+    ]
+    values = [v for _, v in prev_factors + cur_factors]
+    if any(v is None for v in values):
+        return {"ok": False, "rows": [], "roe_prev": None, "roe_cur": None,
+                "change": None, "reason": "缺少净利润、利润总额、收入、资产或权益数据"}
+
+    base, current = 1.0, 1.0
+    for _, v in prev_factors:
+        base *= v
+    for _, v in cur_factors:
+        current *= v
+    rows, running = [], base
+    for i, ((name, prev), (_, cur)) in enumerate(zip(prev_factors, cur_factors)):
+        mixed = 1.0
+        for j in range(5):
+            mixed *= cur_factors[j][1] if j <= i else prev_factors[j][1]
+        rows.append({"因素": name, "上期": prev, "本期": cur, "贡献": mixed - running})
+        running = mixed
+    note = "未披露利息费用时按 0 处理，利息负担效应可能偏低。" if not data.get("利息费用") else ""
+    return {"ok": True, "rows": rows, "roe_prev": base, "roe_cur": current,
+            "change": current - base, "note": note,
+            "identity_ok": abs(sum(r["贡献"] for r in rows) - (current - base)) < 1e-12}
+
+
 def gross_margin_breakdown(pdf_data: dict) -> dict:
     """毛利率变动 = 收入影响（成本不变）+ 成本影响（收入已变）。"""
     data = build_data(pdf_data)
@@ -80,7 +138,7 @@ _SECTION_PREFIX_RE = re.compile(r"^[一二三四五六七八九十]+、[^。！�
 _HEADING_PREFIXES = (
     re.compile(r"^第[一二三四五六七八九十]+节[^。！？；]{0,40}?(?=[一二三四五六七八九十]+、|（)"),
     re.compile(r"^[一二三四五六七八九十]+、[^。！？；]{0,40}?(?=（|\d+、|$)"),
-    re.compile(r"^（[一二三四五六七八九十]+）[^。！？；]{0,30}?(?=公司|本|报告|主要|经营|$)"),
+    re.compile(r"^（[一二三四五六七八九十]+）[^。！？；]{0,30}?(?=公司|本|报告|主要|经营|\d+、|$)"),
     re.compile(r"^\d+、[^。！？；]{0,20}?(?=公司|本|报告|主要|经营|$)"),
 )
 
@@ -125,7 +183,14 @@ def _sentence_snippet(text: str, keyword: str, max_len: int = 460) -> str:
         start = max(start, text.rfind(ch, 0, idx) + 1)
     header = text.rfind("年度报告全文", max(0, start - 60), idx)
     if header >= 0:
-        start = header + len("年度报告全文")
+        # 页眉只向前裁掉，不能把起点退回到句首之前，否则会带出半句残句
+        start = max(start, header + len("年度报告全文"))
+    # 表格页可能连续上百字没有句号，导致锚点前把整张表带进来；
+    # 锚点过远时只保留关键词前最近一句/最近 160 字。
+    if idx - start > 180:
+        window = max(0, idx - 160)
+        punct = max(text.rfind(ch, window, idx) for ch in "。！？；\n")
+        start = punct + 1 if punct >= 0 else idx - 60
     end = len(text)
     for ch in "。！？；":
         pos = text.find(ch, idx + len(keyword))
@@ -142,6 +207,11 @@ def _sentence_snippet(text: str, keyword: str, max_len: int = 460) -> str:
                     end = min(len(text), pos + 1)
                     break
     snippet = text[start:end].strip(" \n，、")
+    # 页面从半句开始时，丢弃关键词之前的残句，避免出现“务模式……”这类片段
+    if start == 0 and "。" in snippet:
+        head, tail = snippet.split("。", 1)
+        if len(head) < 80 and keyword not in head and len(tail) > 20:
+            snippet = tail.lstrip("，、； ")
     snippet = _HEADER_RE.sub("", snippet).strip()
     snippet = _SECTION_PREFIX_RE.sub("", snippet).strip()
     snippet = _strip_headings(snippet)

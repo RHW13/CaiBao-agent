@@ -3,10 +3,12 @@
 链路：上传年报/半年报/季报 → 解析三表 → 36 比率 → 杜邦 → 风险 → 拐点 → 问答 → 投研底稿。
 """
 import base64
+import hashlib
 import os
 import tempfile
 from datetime import datetime
 from html import escape as _html_escape
+from pathlib import Path
 
 import pandas as pd
 import streamlit as st
@@ -19,17 +21,27 @@ from core.evidence import indicator_evidence, attach_evidence
 from core.ratios import compute_ratios, build_data, dupont_analysis, dupont_roe
 from core.formula_llm import nl_to_ast, missing_vars
 from core.evaluator import evaluate
-from core.risk import scan_risks
-from core.scores import altman_z, f_score, five_dimension_scores, radar_chart, grade
+from core.risk import scan_risks, accounting_quality
+from core.scores import (altman_z, f_score, five_dimension_scores, radar_chart,
+                         grade, wal_score)
 from core.risk_summary import risk_summary, cite_html
 from core.adapt import adaptation
+from core.advanced import (
+    CASE_LIBRARY, accounting_change_summary, debt_structure, financial_metrics,
+    minority_interest, shareholder_sustainability, sustainable_growth,
+    task_checklist, working_capital,
+)
 from core.trend import trend_panel, backtest
 from core.benchmark import compare, bar_chart, score_matrix
-from core.attribution import dupont_attribution, gross_margin_breakdown, mdna_evidence
-from core.forecast import forecast, dcf
+from core.attribution import (dupont_attribution, palepu_attribution,
+                              gross_margin_breakdown, mdna_evidence)
+from core.forecast import forecast, dcf, valuation_summary
+from core.quality import earnings_quality
+from core.cashflow import cashflow_structure
+from core.structure import balance_common_size
 from core.qa import answer as qa_answer, llm_stream, validate_answer
 from core.draft import CHAPTERS, assemble, to_docx, to_markdown, to_pdf, tables_to_pdf
-from core.report import build_report, render_pdf
+from core.report import build_report, render_pdf, infer_industry
 from core.config import get_llm_client
 import ui_theme as ui
 import qa_widget_component as qa_widget
@@ -95,7 +107,7 @@ _HISTORY_API = ("list_records", "get_record", "load_bytes", "add_record",
                 "delete_record", "clear_all", "record_status", "total_size")
 HISTORY_OK = all(hasattr(history, name) for name in _HISTORY_API)
 
-MAX_MB = 50
+MAX_MB = 100
 # 单次横向对标最多纳入的文件数（含当前已上传公司），避免批量上传占满内存
 MAX_BENCH_FILES = 20
 
@@ -219,7 +231,8 @@ def memo(key: str, factory):
 def make_research_report(draft: dict, pdf_data: dict, extra: dict, allow_ai: bool) -> dict:
     """生成报告并缓存 PDF 字节；预览与下载复用同一份字节。"""
     inputs = {"price": (extra or {}).get("每股市价"),
-              "dividend": (extra or {}).get("每股股利")}
+              "dividend": (extra or {}).get("每股股利"),
+              "industry": st.session_state.get("industry_current") or ""}
     inputs.update(st.session_state.get("report_inputs") or {})
     report = build_report(
         draft, pdf_data, inputs=inputs, allow_llm=allow_ai,
@@ -275,6 +288,115 @@ def report_fill_dialog(missing: list) -> None:
         skipped.update(item["key"] for item in missing)
         st.session_state["report_skipped"] = sorted(skipped)
         st.rerun()
+
+
+_TASK_CARDS = [
+    ("快速体检", "研究", "先看三表、核心比率与风险信号，快速判断财务健康度。"),
+    ("风险排雷", "排雷", "聚焦 Altman Z、F 分数、风险信号与偿债压力。"),
+    ("估值选股", "选股", "看评分、盈利质量、相对估值与 DCF 情景。"),
+    ("拐点跟踪", "拐点", "看营收、应收、存货、现金流与合同负债的背离。"),
+]
+
+
+def analysis_task_cards() -> None:
+    """任务导向入口：只做导航，不替代现有场景与全部工具。"""
+    st.markdown("#### 从分析任务开始")
+    st.caption("选择目标后会自动切换分析场景；下方仍保留全部工具页签。")
+    cols = st.columns(len(_TASK_CARDS))
+    for i, (title, scene, desc) in enumerate(_TASK_CARDS):
+        with cols[i]:
+            with st.container(border=True):
+                st.markdown(f'<div class="cb-task-title">{title}</div>',
+                            unsafe_allow_html=True)
+                st.markdown(f'<div class="cb-task-desc">{desc}</div>',
+                            unsafe_allow_html=True)
+                if st.button("进入", key=f"task_{i}_{scene}", width="stretch"):
+                    st.session_state["scenario"] = scene
+                    st.rerun()
+
+
+def advanced_frame(rows: list) -> pd.DataFrame:
+    """把 mixed-unit 指标行格式化为可直接展示的表格。"""
+    out = []
+    for row in rows:
+        value = row.get("数值")
+        unit = row.get("单位") or ""
+        if value is None:
+            shown = "—"
+        elif unit == "%":
+            shown = f"{value:.1%}"
+        elif unit == "倍":
+            shown = f"{value:.2f}"
+        elif unit == "天":
+            shown = f"{value:.1f}"
+        else:
+            shown = f"{value:.2f}"
+        out.append({"指标": row.get("指标"), "数值": shown,
+                    "单位": unit, "说明": row.get("说明") or ""})
+    return pd.DataFrame(out)
+
+
+def quality_summary(data: dict, ratios: pd.DataFrame, adapt: dict,
+                    meta: dict, industry: str) -> None:
+    """数据质量与口径摘要：先告诉用户“这份分析能不能用”。"""
+    warnings = data.get("warnings") or []
+    unknown = sorted(set(data.get("unknown_accounts") or []))
+    sheets = [name for name in ("balance_sheet", "income", "cashflow")
+              if data.get(name) is not None]
+    ok = int(ratios["数值"].notna().sum()) if ratios is not None and len(ratios) else 0
+    total = len(ratios) if ratios is not None else 0
+    unit = (meta.get("unit") or "元")
+    unit_text = f"{unit}（未识别，按元处理）" if meta.get("unit_assumed") else unit
+    period = adapt.get("period_label") or "—"
+    industry_text = industry or "未识别"
+    sheet_text = "完整" if len(sheets) == 3 else f"缺 {3 - len(sheets)} 张"
+    alert_text = "无" if not warnings and not unknown else f"{len(warnings)} 警告 / {len(unknown)} 非标准科目"
+    items = [
+        ("报告期", period, ""),
+        ("行业", industry_text, ""),
+        ("原表单位", unit_text, "cb-q-warn" if meta.get("unit_assumed") else "cb-q-ok"),
+        ("三表解析", sheet_text, "cb-q-ok" if len(sheets) == 3 else "cb-q-bad"),
+        ("可计算指标", f"{ok} / {total}", "cb-q-ok" if total and ok / total >= 0.7 else "cb-q-warn"),
+        ("数据提示", alert_text, "cb-q-warn" if warnings or unknown else "cb-q-ok"),
+    ]
+    cells = "".join(
+        f'<div class="cb-qitem {cls}"><span>{_html_escape(label)}</span>'
+        f'<b>{_html_escape(str(value))}</b></div>'
+        for label, value, cls in items
+    )
+    st.markdown(
+        '<div class="cb-quality"><div class="cb-quality-head">分析可信度速览</div>'
+        f'<div class="cb-quality-grid">{cells}</div></div>',
+        unsafe_allow_html=True,
+    )
+    if warnings or unknown:
+        with st.expander("查看解析提示与口径说明"):
+            for w in warnings:
+                st.write("· " + str(w))
+            if unknown:
+                st.caption("非标准科目（未归一，原样保留）：" + "、".join(unknown))
+    st.caption(f"行业语境：{industry_text}。比率解释需结合行业与报告期；"
+               "如需同行对比，请到「横向对标」页加入样本。")
+    if adapt.get("reasons"):
+        st.caption("；".join(adapt["reasons"]))
+
+
+def sample_guide() -> None:
+    """示例年报的推荐阅读顺序；可关闭，不强制。"""
+    if not st.session_state.get("_sample_active") or st.session_state.get("_sample_guide_closed"):
+        return
+    with st.container(border=True):
+        head, close = st.columns([8, 1], vertical_alignment="center")
+        head.markdown(
+            '<div class="cb-guide"><b>示例阅读顺序</b>　'
+            '数据质量 → 盈余质量 → 风险扫描 → 归因与预测 → 投研底稿。'
+            '这是一条“先判断数据能不能用，再解释利润与风险”的路径，'
+            '不是投资建议。</div>',
+            unsafe_allow_html=True,
+        )
+        if close.button("关闭引导", key="sample_guide_close", width="stretch"):
+            st.session_state["_sample_guide_closed"] = True
+            st.rerun()
 
 
 def table_export_panel(prefix: str, page_name: str, tables: list, meta: dict) -> None:
@@ -361,6 +483,24 @@ def parse_bytes(content: bytes) -> dict:
     except Exception as exc:  # 损坏 / 加密 / 非标准 PDF
         # 不向界面回显底层异常文本，避免泄露服务端临时路径与解析库内部细节；
         # 具体原因保留在异常链中，供日志与本地排查使用。
+        raise RuntimeError("无法解析该 PDF。请确认文件完整、未加密且为原始下载件。") from exc
+    finally:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+
+
+def parse_bytes_progress(content: bytes, progress_cb) -> dict:
+    """大文件解析带逐页进度；不走 cache_data，避免进度回调无法执行。"""
+    with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as f:
+        f.write(content)
+        tmp = f.name
+    try:
+        return load_pdf(tmp, progress_cb=progress_cb)
+    except ParseError:
+        raise
+    except Exception as exc:
         raise RuntimeError("无法解析该 PDF。请确认文件完整、未加密且为原始下载件。") from exc
     finally:
         try:
@@ -646,6 +786,14 @@ else:
 uploaded = None
 if _view == "财报分析":
     uploaded = st.sidebar.file_uploader("上传年报 PDF", type=["pdf"], key="uploader")
+    if uploaded is not None:
+        st.session_state.pop("_sample_active", None)
+    _sample_path = Path(__file__).with_name("data") / "159.pdf"
+    if uploaded is None and _sample_path.exists():
+        if st.sidebar.button("使用示例年报（159.pdf）", width="stretch",
+                             help="无需文件对话框，可直接载入样例，便于快速体验与自动化测试"):
+            st.session_state["_sample_active"] = True
+            st.rerun()
     if LOGGED_IN:
         sidebar_history(uploaded)
 
@@ -672,9 +820,16 @@ if LOGGED_IN and HISTORY_OK and active:
         st.session_state.pop("history_active", None)
 if source is None and uploaded is not None:
     source = uploaded
+if source is None and st.session_state.get("_sample_active"):
+    _sample_path = Path(__file__).with_name("data") / "159.pdf"
+    if _sample_path.exists():
+        _blob = _sample_path.read_bytes()
+        source = _HistoryFile({"name": "示例_159.pdf", "size": len(_blob)}, _blob)
+    else:
+        st.session_state.pop("_sample_active", None)
 
 scenario = st.sidebar.radio(
-    "分析场景", ["研究", "选股", "排雷", "拐点"],
+    "分析场景", ["研究", "选股", "排雷", "拐点"], key="scenario",
     help="研究＝全量分析；选股＝评分与估值；排雷＝风险与财务安全；拐点＝背离信号",
 )
 
@@ -709,23 +864,45 @@ if source is None:
 if source.size > MAX_MB * 1024 * 1024:
     st.error(f"文件 {source.size / 1024 / 1024:.1f}MB 超过 {MAX_MB}MB 上限，请压缩后再上传。")
     st.stop()
+_size_mb = source.size / 1024 / 1024
+if _size_mb > 60:
+    st.warning(f"文件较大（{_size_mb:.1f}MB），解析页数较多时可能需要较长时间，"
+               "请保持页面打开；若长时间无响应，可压缩后再试。")
 
 file_key = f"{source.name}|{source.size}"
 if st.session_state.get("draft_key") != file_key:
     for _k in ("draft", "bench_results", "report", "report_pdf",
-               "report_inputs", "report_skipped"):
+               "report_inputs", "report_skipped", "_parsed_cache"):
         st.session_state.pop(_k, None)
     st.session_state["draft_key"] = file_key
+
+_parse_key = hashlib.sha1(source.getvalue()).hexdigest()
+_cached_parse = st.session_state.get("_parsed_cache") or {}
 try:
-    with st.spinner("解析财报…"):
-        data = parse_bytes(source.getvalue())
+    if _cached_parse.get("key") == _parse_key:
+        data = _cached_parse["data"]
+    elif _size_mb >= 1.5:
+        _bar = st.progress(0.0, text=f"解析财报（{_size_mb:.1f}MB）…准备中")
+        try:
+            def _progress(done, total):
+                if done == 1 or done == total or done % 5 == 0:
+                    _bar.progress(min(1.0, done / max(total, 1)),
+                                  text=f"解析第 {done}/{total} 页")
+            data = parse_bytes_progress(source.getvalue(), _progress)
+        finally:
+            _bar.empty()
+        st.session_state["_parsed_cache"] = {"key": _parse_key, "data": data}
+    else:
+        with st.spinner(f"解析财报（{_size_mb:.1f}MB）…页数较多时请稍候"):
+            data = parse_bytes(source.getvalue())
 except (ParseError, RuntimeError) as e:
     st.error(str(e))
     st.stop()
 
 # 解析成功后写入上传历史（同内容文件自动去重，不改变首次上传时间）；
 # 刚执行「清空所有记录」时，当前打开的文件不再写回，直到用户更换文件。
-if LOGGED_IN and HISTORY_OK and st.session_state.get("_history_no_save_sig") != f"{source.name}|{source.size}":
+if (LOGGED_IN and HISTORY_OK and not st.session_state.get("_sample_active")
+        and st.session_state.get("_history_no_save_sig") != f"{source.name}|{source.size}"):
     history.add_record(SUBJECT, source.name, source.getvalue(), data.get("meta") or {})
 
 index = build_index(data)
@@ -743,6 +920,10 @@ ui.company_header(
     meta.get("year") or "",
     meta.get("period") or "年度报告",
 )
+_year_match = str(meta.get("year") or "").strip()[:4]
+if _year_match.isdigit() and int(_year_match) < datetime.now().year - 1:
+    st.info(f"当前报告期为 {meta.get('year')} 年 {meta.get('period') or ''}，"
+            "距当前已超过一年；如需最新数据，请上传最近一期报告。")
 
 qa_event = qa_widget.mount(
     st.session_state.get("chat", []),
@@ -785,6 +966,17 @@ _scene_title, _scene_hint, _scene_tabs = SCENES[scenario]
 _ratio_key = (f"ratios|{file_key}|{quick_ratio}|{roe_caliber}"
               f"|{price}|{dividend}|{dep_amort}")
 _quick = memo(_ratio_key, lambda: compute_ratios(data, caliber=caliber_map, extra=extra))
+_industry = memo(f"industry|{file_key}", lambda: infer_industry(data))
+_industry_key = f"industry_{file_key}"
+st.sidebar.text_input("行业（可修正）", value=_industry or "",
+                      key=_industry_key,
+                      help="自动识别可能为空；可手工修正，报告与行业语境会使用此值。")
+_industry = (st.session_state.get(_industry_key) or _industry or "").strip()
+st.session_state["industry_current"] = _industry
+_adapt_page = adaptation(data)
+analysis_task_cards()
+quality_summary(data, _quick, _adapt_page, meta, _industry)
+sample_guide()
 with st.container(border=True):
     st.markdown(f"**{scenario}模式 · {_scene_title}**")
     st.caption(_scene_hint + "　建议重点查看：" + "、".join(_scene_tabs))
@@ -815,12 +1007,40 @@ with tab1:
         st.caption(f"原表单位：{_unit}（页面金额已统一换算为元）。")
     for w in data.get("warnings", []):
         st.warning(w)
+    _check = task_checklist(data, meta, scenario, price=price or None)
+    with st.expander(f"本次任务清单 · {scenario}（{_check['summary']}）", expanded=True):
+        st.caption("只反映当前数据是否足以完成该场景，不替代结论；待补充项请回看解析或手工补录。")
+        st.dataframe(pd.DataFrame(_check["items"]), width="stretch", hide_index=True)
     unknown = sorted(set(data.get("unknown_accounts", [])))
     if unknown:
         with st.expander(f"非标准科目（{len(unknown)} 项，未归一，原样保留）"):
             st.caption("这些科目名称不在内置词典中，已原样保留在三表里；"
                        "只有被指标公式引用的科目才会影响计算。")
             st.code("、".join(unknown), language=None)
+    _cs = memo(f"common|{file_key}", lambda: balance_common_size(data))
+    if _cs.get("ok"):
+        with st.expander("资产负债表共同比与结构变动（本期 / 上期）"):
+            st.caption("占比 = 科目金额 ÷ 资产总计；只列示可计算的主要科目，不补零。")
+            _cs_rows = []
+            for _r in _cs["rows"]:
+                _cs_rows.append({
+                    "分类": _r["分类"], "科目": _r["科目"],
+                    "本期金额(亿元)": (None if _r["本期金额"] is None
+                                     else round(_r["本期金额"] / 1e8, 2)),
+                    "本期占比": (None if _r["本期占比"] is None
+                               else f"{_r['本期占比']:.1%}"),
+                    "上期占比": (None if _r["上期占比"] is None
+                               else f"{_r['上期占比']:.1%}"),
+                    "占比变动": (None if _r["占比变动"] is None
+                               else f"{_r['占比变动']:+.1%}"),
+                })
+            st.dataframe(pd.DataFrame(_cs_rows), width="stretch", hide_index=True)
+            if _cs["changes"]:
+                st.markdown("**结构变动 Top**")
+                st.dataframe(pd.DataFrame([
+                    {"科目": _r["科目"], "占比变动": f"{_r['占比变动']:+.1%}"}
+                    for _r in _cs["changes"]
+                ]), width="stretch", hide_index=True)
     sheet_tables = [
         {"name": label, "frame": df}
         for label, df in [
@@ -841,6 +1061,13 @@ with tab1:
         else:
             st.dataframe(df, width="stretch", hide_index=True)
     table_export_panel("sheet", "报表预览", sheet_tables, meta)
+    with st.expander("案例库：三种典型分析路径"):
+        st.caption("用于教学与自查，不代表当前公司结论；请结合本公司数据判断。")
+        for _case in CASE_LIBRARY:
+            st.markdown(f"**{_case['title']}**　`{_case['type']}`")
+            st.write(f"关注：{_case['focus']}")
+            st.caption(_case["steps"])
+            st.caption("常见误读：" + _case["warning"])
 
 with tab2:
     # 溯源计算较重（36 指标 × 全表模糊匹配），按文件+口径缓存，避免每次交互重算
@@ -862,6 +1089,65 @@ with tab2:
     _period = adaptation(data)
     if not _period["annualized"]:
         st.caption(f"{_period['period_label']}：报告期值，未年化。")
+    if _period["unit_assumed"]:
+        st.warning("未识别到报表金额单位，当前按「元」处理；"
+                   "若数值量级明显异常，请核对年报单位或改用带单位声明的版本。")
+
+    _earn = memo(f"earn|{file_key}", lambda: earnings_quality(data))
+    st.subheader("盈余质量四问")
+    st.caption(_earn["summary"])
+    if _period["is_financial"]:
+        st.caption("金融企业部分科目口径与工商企业不同，四问仅作辅助参考。")
+    st.dataframe(
+        pd.DataFrame([
+            {"问题": r["指标"], "数值": r["展示"], "判定": r["判定"],
+             "说明": r["说明"], "页码": f"第{r['页码']}页" if r["页码"] else "—"}
+            for r in _earn["items"]
+        ]),
+        width="stretch", hide_index=True,
+        column_config={"判定": st.column_config.TextColumn(width="small")},
+    )
+
+    _adv_data = memo(f"advanced|{file_key}", lambda: build_data(data, extra))
+    _ccc = memo(f"ccc|{file_key}", lambda: working_capital(_adv_data))
+    _debt = memo(f"debt|{file_key}", lambda: debt_structure(_adv_data))
+    _sgr = memo(f"sgr|{file_key}|{dividend}", lambda: sustainable_growth(
+        _adv_data, dividend=dividend or None))
+    _sr = memo(f"sr|{file_key}|{dividend}", lambda: shareholder_sustainability(
+        data, _adv_data, dividend=dividend or None))
+    _mi = memo(f"mi|{file_key}", lambda: minority_interest(_adv_data))
+
+    with st.expander("结构深挖：营运资本 / 债务期限 / 增长质量 / 股东回报 / 少数股东"):
+        st.caption("全部由三表科目确定性计算；缺失显示“—”，不补零、不猜测。")
+        a1, a2, a3, a4, a5 = st.tabs(
+            ["营运资本", "债务期限", "增长质量", "股东回报", "少数股东"])
+        with a1:
+            if _period["is_financial"]:
+                st.info("金融企业不使用存货/应收/应付口径，CCC 不适用。")
+            st.dataframe(advanced_frame(_ccc["rows"]), width="stretch", hide_index=True)
+            st.caption(_ccc["note"])
+        with a2:
+            st.dataframe(advanced_frame(_debt["rows"]), width="stretch", hide_index=True)
+            for _flag in _debt["flags"]:
+                st.warning(_flag)
+        with a3:
+            st.dataframe(advanced_frame(_sgr["rows"]), width="stretch", hide_index=True)
+            if _sgr["sgr"] is not None:
+                _rev_txt = ("—" if _sgr["revenue_growth"] is None
+                            else f"{_sgr['revenue_growth']:.1%}")
+                st.caption(f"可持续增长率 {_sgr['sgr']:.1%}；实际收入增速 {_rev_txt}。")
+            for _flag in _sgr["flags"]:
+                st.caption("· " + _flag)
+        with a4:
+            st.dataframe(advanced_frame(_sr["rows"]), width="stretch", hide_index=True)
+            for _flag in _sr["flags"]:
+                st.warning(_flag)
+            if _sr.get("buyback"):
+                st.caption(f"回购披露：第{_sr['buyback']['page']}页")
+        with a5:
+            st.dataframe(advanced_frame(_mi["rows"]), width="stretch", hide_index=True)
+            for _flag in _mi["flags"]:
+                st.warning(_flag)
 
     ratio_blocks = []
     for cat in ratios["板块"].drop_duplicates():
@@ -910,6 +1196,24 @@ with tab3:
             "驱动类型判断：销售净利率反映盈利能力，总资产周转率反映营运能力，"
             "权益乘数反映财务杠杆；需结合同行业对比判断 ROE 的可持续性。"
         )
+    _pal = memo(f"palepu|{file_key}", lambda: palepu_attribution(data))
+    if PRO_VIEW:
+        with st.expander("帕利普五因素分解（专业视图）"):
+            if _pal.get("ok"):
+                st.caption("ROE = 税负效应 × 利息负担 × 营业利润率 × 总资产周转率 × 权益乘数")
+                st.dataframe(pd.DataFrame([
+                    {"因素": r["因素"],
+                     "上期": f"{r['上期']:.4f}", "本期": f"{r['本期']:.4f}",
+                     "贡献": f"{r['贡献']:+.4%}"}
+                    for r in _pal["rows"]
+                ]), width="stretch", hide_index=True)
+                st.caption(f"ROE：{_pal['roe_prev']:.2%} → {_pal['roe_cur']:.2%}，"
+                           f"变动 {_pal['change']:+.2%}；"
+                           f"分解恒等式{'已对账' if _pal['identity_ok'] else '存在差异'}。")
+                if _pal.get("note"):
+                    st.caption(_pal["note"])
+            else:
+                st.info(_pal.get("reason") or "数据不足，暂不能做五因素分解。")
     table_export_panel("dupont", "杜邦分析", [{"name": "杜邦三因素分解", "frame": dpt}], meta)
 
 with tab4:
@@ -991,6 +1295,7 @@ with tab6:
     risk = memo(f"risk|{file_key}|{use_llm}",
                 lambda: scan_risks(data, index=index, use_llm=use_llm))
     signals = risk["signals"]
+    _risk_data = memo(f"valdata|{file_key}", lambda: build_data(data, extra))
 
     r1, r2, r3 = st.columns(3)
     r1.metric("高危", sum(s["等级"] == "高危" for s in signals))
@@ -1018,12 +1323,54 @@ with tab6:
     else:
         st.info("未命中规则信号。")
 
+    st.subheader("会计质量清单")
+    st.caption("对应教材“会计分析 / 信息质量”视角：未检索到只代表本次规则未命中，"
+               "不等于不存在；请结合附注人工复核。")
+    st.dataframe(
+        pd.DataFrame([
+            {"项目": r["项目"], "状态": r["状态"], "等级": r["等级"],
+             "页码": (f"第{r['页码']}页" if r["页码"] else "—"), "说明": r["说明"]}
+            for r in accounting_quality(signals, _risk_data)
+        ]),
+        width="stretch", hide_index=True,
+        column_config={"等级": st.column_config.TextColumn(width="small")},
+    )
+    _scope = risk.get("scope") or {}
+    if _scope:
+        with st.expander("检索范围与命中数"):
+            st.caption(f"已扫描 {_scope.get('pages', 0)} 页，覆盖："
+                       + "、".join(_scope.get("sections") or []))
+            for _name, _kws in (_scope.get("keywords") or {}).items():
+                st.write(f"· {_name}：命中 {_scope.get('hits', {}).get(_name, 0)} 条；"
+                         f"关键词：{'、'.join(_kws)}")
+            st.caption("0 命中只代表本次规则未检索到，不代表该事项不存在；请结合附注人工复核。")
+
+    with st.expander("会计政策 / 估计变更影响"):
+        _chg = memo(f"acctchg|{file_key}", lambda: accounting_change_summary(data))
+        if not _chg["ok"]:
+            st.info(_chg["note"])
+        else:
+            st.dataframe(pd.DataFrame([
+                {"类型": r["类型"], "页码": f"第{r['页码']}页",
+                 "金额（亿元）": None if r["金额"] is None else round(r["金额"] / 1e8, 4),
+                 "摘要": r["摘要"]}
+                for r in _chg["items"]
+            ]), width="stretch", hide_index=True)
+            st.caption(_chg["note"])
+
     st.subheader("风险评分（M5）")
     _adapt = adaptation(data)
+    if _adapt["is_financial"]:
+        _fm = memo(f"finmetrics|{file_key}|{_adapt['financial_type']}",
+                   lambda: financial_metrics(data, _risk_data, _adapt["financial_type"]))
+        with st.expander(f"金融行业指标包 · {_adapt['financial_type']}"):
+            if _fm["ok"]:
+                st.dataframe(advanced_frame(_fm["rows"]), width="stretch", hide_index=True)
+            st.caption(_fm["note"])
     if not _adapt["altman_applicable"]:
         st.warning("通用工业模型不适用于银行/保险：" + "；".join(_adapt["reasons"])
                    + "。以下模型结论标注为「不适用」。")
-    vals = memo(f"valdata|{file_key}", lambda: build_data(data, extra))
+    vals = _risk_data
     market_value = price * vals["股本"] if price and vals.get("股本") else None
     alt = altman_z(vals, market_value=market_value)
     f = f_score(vals)
@@ -1062,17 +1409,41 @@ with tab6:
                 st.rerun()
             st.markdown(RISK_HELP[help_key]["body"])
 
-    st.plotly_chart(radar_chart(dim_scores), width="stretch")
+    if _adapt["five_dim_applicable"]:
+        st.plotly_chart(radar_chart(dim_scores), width="stretch")
+    else:
+        st.info(f"检测到{_adapt['financial_type']}报表：五维评分、Altman Z 与"
+                "经营现金流 DCF 不适用，已停用相关图表、评级与优化路径。")
     if PRO_VIEW:
         with st.expander(f"Altman Z 分项（{alt['model']}）"):
-            st.dataframe(
-                pd.DataFrame([{"变量": k, "取值": v} for k, v in alt["parts"].items()]),
-                width="stretch", hide_index=True,
-            )
+            if not _adapt["altman_applicable"]:
+                st.write("金融企业不适用该模型。")
+            else:
+                if alt.get("reason"):
+                    st.caption(alt["reason"])
+                st.dataframe(
+                    pd.DataFrame([{"变量": k, "取值": v} for k, v in alt["parts"].items()]),
+                    width="stretch", hide_index=True,
+                )
         with st.expander("Piotroski F 分数明细"):
             st.dataframe(pd.DataFrame(f["rows"]), width="stretch", hide_index=True)
-        with st.expander("五维评分明细"):
-            st.dataframe(pd.DataFrame(dim_detail), width="stretch", hide_index=True)
+        if _adapt["five_dim_applicable"]:
+            with st.expander("五维评分明细"):
+                st.dataframe(pd.DataFrame(dim_detail), width="stretch", hide_index=True)
+            _wal = wal_score(_risk_data)
+            with st.expander("沃尔评分对照（专业，不参与评级）"):
+                st.caption(_wal["note"])
+                st.dataframe(pd.DataFrame([
+                    {"指标": r["指标"],
+                     "实际值": "—" if r["实际值"] is None else f"{r['实际值']:.2f}",
+                     "目标值": f"{r['目标值']:.2f}", "权重": r["权重"],
+                     "得分": "—" if r["得分"] is None else f"{r['得分']:.1f}",
+                     "说明": r["说明"]}
+                    for r in _wal["rows"]
+                ]), width="stretch", hide_index=True)
+                if _wal["score"] is not None:
+                    st.metric("沃尔对照得分", f"{_wal['score']:.1f} / 100",
+                              help=f"可判定权重合计 {_wal['weight']:.0f}")
 
     st.subheader("风险总结与投资建议")
     use_summary = st.toggle(
@@ -1081,7 +1452,9 @@ with tab6:
     )
     if use_summary:
         summary = risk_summary(
-            signals, dim_scores, dim_detail,
+            signals,
+            dim_scores if _adapt["five_dim_applicable"] else {},
+            dim_detail if _adapt["five_dim_applicable"] else [],
             use_llm=get_llm_client() is not None,
         )
         if summary["note"]:
@@ -1128,6 +1501,27 @@ with tab7:
     t1.metric("预警分", f"{panel['score']} / 100")
     t2.metric("风险等级", panel["level"])
     st.progress(min(max(panel["score"], 0), 100) / 100.0)
+
+    _cf = memo(f"cashflow|{file_key}", lambda: cashflow_structure(data))
+    _adapt_trend = adaptation(data)
+    if _adapt_trend["is_financial"]:
+        st.info("金融企业现金流结构与工商企业口径不同，本区块不输出类型判断。")
+    else:
+        st.subheader("现金流结构画像")
+        st.caption(f"三活动净额组合：{_cf['signs']}　|　{_cf['pattern']}。{_cf['basis']}")
+        st.dataframe(
+            pd.DataFrame([
+                {"项目": r["项目"], "符号": r["符号"],
+                 "金额(亿元)": (None if r["金额"] is None else round(r["金额"] / 1e8, 2))}
+                for r in _cf["rows"]
+            ]),
+            width="stretch", hide_index=True,
+        )
+        if _cf["coverage"] is not None:
+            st.caption(f"经营现金流 / 资本开支 = {_cf['coverage']:.2f} 倍"
+                       + ("（未完全覆盖）" if _cf["coverage"] < 1 else "（可覆盖）"))
+        for _w in _cf["warnings"]:
+            st.warning(_w)
 
     st.dataframe(
         pd.DataFrame([
@@ -1196,6 +1590,10 @@ with tab8:
             column_config={c: st.column_config.NumberColumn(format="%.4f") for c in detail.columns},
         )
         st.subheader("均值 / 中位数 / 分位")
+        if len(results) < 3:
+            summary = summary.drop(
+                columns=[c for c in ("25分位", "75分位") if c in summary.columns])
+            st.caption("样本少于 3 家，分位数不具统计意义，已隐藏。")
         st.dataframe(
             summary, width="stretch", hide_index=True,
             column_config={
@@ -1303,6 +1701,53 @@ with tab9:
         "说明：未引入 Prophet，按最新同比增速做确定性外推；DCF 以经营现金流近似 FCF，"
         "仅用于情景比较，不构成投资建议。"
     )
+
+    st.subheader("估值双轨对照")
+    _val = memo(f"valuation|{file_key}|{price}", lambda: valuation_summary(
+        data, price=price, dividend=dividend))
+    _rel = _val["relative"]
+    if price:
+        v1, v2, v3 = st.columns(3)
+        v1.metric("市盈率 P/E", "—" if _rel["pe"] is None else f"{_rel['pe']:.2f}")
+        v2.metric("市净率 P/B", "—" if _rel["pb"] is None else f"{_rel['pb']:.2f}")
+        v3.metric("市销率 P/S", "—" if _rel["ps"] is None else f"{_rel['ps']:.2f}")
+    else:
+        st.info("未提供每股市价，相对估值暂不可计算；可在侧边栏补充市价后查看。")
+    with st.expander("同行估值区间（可选，手工输入）"):
+        st.caption("仅接受手工输入，不自动抓取行情；至少 3 家才有参考意义。"
+                   "区间用于对照，不构成目标价。")
+        _peer_seed = pd.DataFrame([{"公司": "", "PE": None, "PB": None, "PS": None}
+                                   for _ in range(3)])
+        _peer_edit = st.data_editor(
+            _peer_seed, num_rows="dynamic", hide_index=True,
+            key=f"peer_val_{file_key}",
+            column_config={
+                "PE": st.column_config.NumberColumn(format="%.2f"),
+                "PB": st.column_config.NumberColumn(format="%.2f"),
+                "PS": st.column_config.NumberColumn(format="%.2f"),
+            },
+        )
+        _stats = []
+        for _col, _label in (("PE", "市盈率 P/E"), ("PB", "市净率 P/B"), ("PS", "市销率 P/S")):
+            _vals = pd.to_numeric(_peer_edit[_col], errors="coerce").dropna()
+            if len(_vals):
+                _stats.append({"指标": _label, "样本数": len(_vals),
+                               "最小值": round(float(_vals.min()), 2),
+                               "中位数": round(float(_vals.median()), 2),
+                               "最大值": round(float(_vals.max()), 2)})
+        if _stats:
+            st.dataframe(pd.DataFrame(_stats), width="stretch", hide_index=True)
+            st.caption("同行数据为手工输入，报告期与口径可能不同，横向比较仅供参考。")
+        else:
+            st.caption("尚未输入同行估值数据。")
+    if (_val["dcf"].get("applicable", True) and _val["dcf"].get("ok")
+            and _val["dcf"].get("per_share") is not None):
+        st.caption(f"绝对估值（DCF）：每股价值约 {_val['dcf']['per_share']:.2f} 元"
+                   "（基于当前增速、WACC 与永续增长率假设，仅作情景参考）。")
+    else:
+        st.caption("绝对估值（DCF）：当前数据或行业不适用，不输出单点估值。")
+    for _note in _val["notes"]:
+        st.caption(_note)
 
 with tab10:
     st.caption("数字题由系统直接计算；文本题检索原文并强制标注页码；无依据时拒答。")

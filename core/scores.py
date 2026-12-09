@@ -41,8 +41,13 @@ def altman_z(data: dict, market_value: float = None) -> dict:
     x5 = eval_text(data, "营业收入 / 资产总计")
 
     parts = {"X1": x1, "X2": x2, "X3": x3, "X4": x4, "X5": x5}
+    if listed:
+        reason = "已提供市值，采用上市制造业 Z 模型（X4 用股权市值）"
+    else:
+        reason = "未提供每股市价，采用非上市 Z′ 模型（X4 用账面净资产）"
     if any(v is None for v in parts.values()):
-        return {"z": None, "zone": "数据不足", "model": "上市" if listed else "非上市", "parts": parts}
+        return {"z": None, "zone": "数据不足", "model": "上市" if listed else "非上市",
+                "parts": parts, "reason": reason}
 
     if listed:
         z = 1.2 * x1 + 1.4 * x2 + 3.3 * x3 + 0.6 * x4 + 1.0 * x5
@@ -52,7 +57,7 @@ def altman_z(data: dict, market_value: float = None) -> dict:
         z = 0.717 * x1 + 0.847 * x2 + 3.107 * x3 + 0.420 * x4 + 0.998 * x5
         zone = "安全" if z > 2.90 else ("灰色" if z >= 1.23 else "危险")
         model = "非上市 Z'"
-    return {"z": z, "zone": zone, "model": model, "parts": parts}
+    return {"z": z, "zone": zone, "model": model, "parts": parts, "reason": reason}
 
 
 # ---------------- Piotroski F-score ----------------
@@ -172,6 +177,46 @@ def five_dimension_scores(data: dict):
             })
         scores[dim] = round(20.0 * passed / total, 1) if total else 0.0
     return scores, detail
+
+
+# 沃尔评分对照：权重为示例设置，可按教材/行业调整，不替代五维评分
+_WAL_CHECKS = [
+    ("流动比率", "流动资产合计 / 流动负债合计", 2.0, 25, True),
+    ("产权比率", "负债合计 / 所有者权益合计", 1.5, 25, False),
+    ("资产负债率", "负债合计 / 资产总计", 0.5, 15, False),
+    ("存货周转率", "营业成本 / 存货_平均", 4.0, 10, True),
+    ("应收账款周转率", "营业收入 / 应收账款_平均", 4.0, 10, True),
+    ("总资产周转率", "营业收入 / 资产总计_平均", 0.6, 10, True),
+    ("销售净利率", "净利润 / 营业收入", 0.03, 5, True),
+]
+
+
+def wal_score(data: dict) -> dict:
+    """可选“沃尔评分对照”：按示例权重计算相对比率得分。
+
+    仅用于专业视图的对照，不替代五维评分、不参与评级。缺失项不计入
+    可判定权重，最终按“得分/可判定权重×100”折算。
+    """
+    rows, earned, weight = [], 0.0, 0.0
+    for name, formula, target, w, higher_better in _WAL_CHECKS:
+        value = eval_text(data, formula)
+        if value is None:
+            rows.append({"指标": name, "实际值": None, "目标值": target,
+                         "权重": w, "得分": None, "说明": "数据缺失"})
+            continue
+        if higher_better:
+            ratio = min(1.0, max(0.0, value / target)) if target else 0.0
+        else:
+            ratio = min(1.0, max(0.0, target / value)) if value > 0 else 0.0
+        score = w * ratio
+        earned += score
+        weight += w
+        rows.append({"指标": name, "实际值": value, "目标值": target,
+                     "权重": w, "得分": score,
+                     "说明": "达标" if ratio >= 1 else "未达标"})
+    total = (earned / weight * 100.0) if weight else None
+    return {"score": total, "earned": earned, "weight": weight, "rows": rows,
+            "note": "权重为示例设置，可按教材或行业调整；本评分不参与评级。"}
 
 
 def radar_chart(scores) -> go.Figure:
