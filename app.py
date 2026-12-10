@@ -47,6 +47,7 @@ from core.draft import CHAPTERS, assemble, to_docx, to_markdown, to_pdf, tables_
 from core.report import build_report, render_pdf, infer_industry
 from core.config import get_llm_client
 import ui_theme as ui
+import ui_fmt
 import qa_widget_component as qa_widget
 import identity_widget_component as identity_widget
 
@@ -57,6 +58,7 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 ui.apply_theme()
+ui_fmt.install()
 st.session_state.setdefault("chat", [])
 
 # ---------------- 身份识别：账号登录态（历史记录仅对登录用户开放） ----------------

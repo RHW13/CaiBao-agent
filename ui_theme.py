@@ -16,6 +16,10 @@ CSS = """
 }
 html, body, .stApp, [data-testid="stMarkdownContainer"]{
   font-family:-apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
+  /* 数字等宽等高，千位分隔逗号后不再出现参差间隙，跨字体/跨屏保持一致 */
+  font-variant-numeric:tabular-nums lining-nums;
+  font-feature-settings:"tnum" 1, "lnum" 1;
+  font-kerning:normal;
 }
 .stApp{
   background:
@@ -110,6 +114,10 @@ div[data-testid="stMetric"] label p{
 }
 div[data-testid="stMetricValue"]{
   font-family:Georgia,"Songti SC",serif; color:var(--navy);
+  font-variant-numeric:tabular-nums lining-nums;
+  font-feature-settings:"tnum" 1, "lnum" 1;
+  white-space:nowrap; letter-spacing:.005em;
+  font-kerning:normal;
 }
 
 /* ---------- 标签页 ---------- */
@@ -262,6 +270,21 @@ iframe[title*="identity_widget"]{
   border:6px solid transparent; border-top-color:#12345E;
 }
 .cb-cite:hover .cb-tip{ display:block; }
+
+/* ---------- 数字排版：等宽紧凑与跨屏一致 ---------- */
+/* 风险总结、问答结论、报告预览里的金额数字同样等宽、等高，千位分隔整齐 */
+.cb-summary, .cb-risk-point, .cb-guide, .cb-co-meta{
+  font-variant-numeric:tabular-nums lining-nums;
+  font-feature-settings:"tnum" 1, "lnum" 1;
+}
+/* 指标卡与卡片内的金额数值不换行，避免千位分隔逗号后断裂错位 */
+[data-testid="stMetricValue"], [data-testid="stMetricValue"] span{
+  white-space:nowrap;
+}
+/* 侧边栏与标题里的数字跟随正文等宽，保持全局一致 */
+[data-testid="stMetricLabel"]{
+  letter-spacing:.04em;
+}
 </style>
 """
 
