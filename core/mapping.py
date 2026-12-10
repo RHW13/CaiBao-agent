@@ -382,9 +382,3 @@ def normalize_account(name: str) -> str:
             break
         n = m
     return aliases.get(n, n)
-
-
-def dump_default_aliases(path: str) -> None:
-    """将内置默认词典导出为 JSON（用于生成 data/mappings.json）。"""
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(DEFAULT_ALIASES, f, ensure_ascii=False, indent=2)

@@ -488,10 +488,6 @@ def retrieve(question: str, pdf_data: dict, limit: int = 4) -> list:
     return _retrieve_scored(question, pdf_data, limit)[0]
 
 
-def _retrieve(question: str, pdf_data: dict, limit: int = 4) -> list:
-    return retrieve(question, pdf_data, limit)
-
-
 # ---------------- 答案校验 ----------------
 
 

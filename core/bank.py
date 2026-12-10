@@ -95,7 +95,7 @@ def bank_rows(statements: dict, data: dict) -> list:
     op_profit = _v(data, "营业利润")
     loans, loans_single = _avg(data, "发放贷款和垫款")
     deposits = _v(data, "吸收存款")
-    assets, assets_single = _avg(data, "资产总计")
+    assets, _ = _avg(data, "资产总计")
     equity, equity_single = _avg(data, "所有者权益合计")
 
     # 1. 净息差（近似）：利息净收入 / 生息资产平均
