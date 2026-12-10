@@ -34,14 +34,6 @@ _SYS_PROMPT = (
 )
 
 
-def _pct(v):
-    return "—" if v is None else f"{v:.2%}"
-
-
-def _amt(v):
-    return "—" if v is None else f"{v / 1e8:.2f} 亿元"
-
-
 def _score_line(total, applicable: bool) -> str:
     """金融企业不适用工商企业五维评分，避免 0 分造成误导。"""
     return f"{total:.1f} / 100（{grade(total)}）" if applicable else "不适用（金融企业）"

@@ -7,6 +7,7 @@ import pandas as pd
 
 from .evaluator import eval_text
 from .ratios import build_data
+from .units import fmt_yi
 
 # (名称, 权重, 跟踪科目)
 _SIGNALS = [
@@ -26,10 +27,6 @@ def _growth(cur, prev):
 
 def _pct(x) -> str:
     return "—" if x is None else f"{x:.1%}"
-
-
-def _amt(x) -> str:
-    return "—" if x is None else f"{x / 1e8:.2f} 亿元"
 
 
 def build_series(pdf_data: dict) -> pd.DataFrame:
@@ -80,9 +77,9 @@ def divergence_signals(data: dict) -> list:
     details = [
         f"应收 {_pct(ar_g)} vs 营收 {_pct(rev_g)}",
         f"存货 {_pct(inv_g)} vs 营收 {_pct(rev_g)}（相对变化，两者同降也可能触发，不代表绝对积压）",
-        f"净利润 {_amt(net_profit)}，经营现金流 {_amt(cash)}",
+        f"净利润 {fmt_yi(net_profit)}，经营现金流 {fmt_yi(cash)}",
         f"毛利率 {_pct(gm_prev)} → {_pct(gm)}",
-        f"合同负债 {_amt(contract_prev)} → {_amt(contract)}",
+        f"合同负债 {fmt_yi(contract_prev)} → {fmt_yi(contract)}",
     ]
     return [
         {"名称": name, "触发": bool(hit), "权重": weight, "跟踪": track, "说明": detail}

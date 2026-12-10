@@ -11,6 +11,7 @@ from collections import OrderedDict
 from . import config
 from .notes_scan import build_notes
 from .ratios import build_data
+from .units import fmt_yi
 
 LEVELS = {"高危": 3, "中高": 2, "关注": 1, "提示": 0}
 
@@ -53,10 +54,6 @@ def _cache_put(key, value) -> None:
 def _sig(type_, level, basis, page=None, quote="", source="规则"):
     return {"类型": type_, "等级": level, "依据": basis,
             "页码": page, "原文": quote, "来源": source}
-
-
-def _amt(x) -> str:
-    return "—" if x is None else f"{x / 1e8:.2f} 亿元"
 
 
 def _norm(s: str) -> str:
@@ -142,7 +139,7 @@ def _goodwill_signal(data, index, notes):
         hits = notes.search(["商誉"], limit=1)
         if hits:
             page, quote = hits[0]["page"], hits[0]["snippet"]
-    return _sig("商誉", level, f"商誉 {_amt(goodwill)} / 净资产 {_amt(equity)} = {ratio:.1%}",
+    return _sig("商誉", level, f"商誉 {fmt_yi(goodwill)} / 净资产 {fmt_yi(equity)} = {ratio:.1%}",
                 page, quote)
 
 

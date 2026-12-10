@@ -12,6 +12,11 @@ _UNIT_RE = re.compile(
     r"|以\s*(?:人民币)?\s*(亿元|百万元|万元|千元|元)\s*列示)")
 
 
+def fmt_yi(value) -> str:
+    """把以「元」为单位的金额格式化为亿元字符串；缺失统一返回「—」。"""
+    return "—" if value is None else f"{value / 1e8:.2f} 亿元"
+
+
 def detect_unit(pages: list, stmt_starts: dict = None) -> dict:
     """从三表附近页面识别金额单位并给出换算倍率。
 
