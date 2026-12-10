@@ -1074,10 +1074,7 @@ with tab1:
         ("现金流量表", data.get("cashflow")),
     ]:
         st.subheader(label)
-        if df is None:
-            st.write("未解析到该报表。")
-        else:
-            st.dataframe(df, width="stretch", hide_index=True)
+        ui_fmt.show_financial_table(df)
     table_export_panel("sheet", "报表预览", sheet_tables, meta)
     with st.expander("案例库：三种典型分析路径"):
         st.caption("用于教学与自查，不代表当前公司结论；请结合本公司数据判断。")
@@ -1178,16 +1175,7 @@ with tab2:
         st.subheader(block["name"])
         frame = (block["frame"] if PRO_VIEW
                  else block["frame"].drop(columns=["口径", "备注"], errors="ignore"))
-        st.dataframe(
-            frame,
-            width="stretch",
-            hide_index=True,
-            column_config={
-                "数值": st.column_config.NumberColumn(format="%.4f" if PRO_VIEW else "%.2f"),
-                "重要性": st.column_config.TextColumn(width="small"),
-                "溯源": st.column_config.TextColumn(width="small"),
-            },
-        )
+        ui_fmt.show_financial_table(frame, float_precision=4 if PRO_VIEW else 2)
     table_export_panel("ratio", "财务比率", ratio_blocks, meta)
 
 with tab3:

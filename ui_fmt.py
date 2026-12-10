@@ -8,9 +8,21 @@ import functools
 import pandas as pd
 import streamlit as st
 
-from core.numfmt import number_formats
+from core.numfmt import financial_styler, number_formats
 
 _PATCHED = False
+
+
+def show_financial_table(df, float_precision: int = 2) -> None:
+    """以 HTML 表格渲染财务报表：右对齐 + 英文逗号 + 等宽数字，无画布 UI 元素。
+
+    与 st.dataframe 不同，st.table 走 HTML 渲染，CSS 可控，且不含 glide-data-grid
+    的列宽调整手柄（即数值列右侧的黑色尖角）。
+    """
+    if df is None or getattr(df, "empty", False):
+        st.write("未解析到该报表。")
+        return
+    st.table(financial_styler(df, float_precision=float_precision))
 
 
 def _wrap_dataframe(fn):

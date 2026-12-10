@@ -34,3 +34,34 @@ def number_formats(df) -> dict:
         except (TypeError, ValueError):
             continue
     return out
+
+
+def financial_styler(df, float_precision: int = 2):
+    """返回 pandas Styler：数值列英文逗号千位分隔并右对齐，供 st.table 渲染。
+
+    st.dataframe 走 glide-data-grid 画布渲染，CSS 无法控制内部数字的间距与
+    对齐，且带列宽调整手柄；改用 Styler + st.table 走 HTML 渲染，可实现财务
+    规范的数字右对齐与等宽，并消除画布 UI 元素。
+    """
+    if df is None or not isinstance(df, pd.DataFrame) or df.empty:
+        return df
+    formats = {}
+    for col in df.columns:
+        if _SKIP_COL_RE.search(str(col)):
+            continue
+        series = df[col]
+        try:
+            if pd.api.types.is_float_dtype(series):
+                formats[col] = f"{{:,.{float_precision}f}}"
+            elif pd.api.types.is_integer_dtype(series):
+                if bool((series.abs() >= 1000).any()):
+                    formats[col] = "{:,}"
+        except (TypeError, ValueError):
+            continue
+    if not formats:
+        return df
+    return df.style.format(formats, na_rep="—").set_properties(
+        subset=list(formats.keys()),
+        **{"text-align": "right", "font-variant-numeric": "tabular-nums"},
+    )
+
