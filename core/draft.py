@@ -16,7 +16,6 @@ from .adapt import adaptation
 from .attribution import dupont_attribution, gross_margin_breakdown, mdna_evidence
 from .benchmark import compare
 from .forecast import dcf, forecast
-from .numfmt import format_strings_cn
 from .ratios import build_data, compute_ratios
 from .risk import scan_risks
 from .scores import altman_z, f_score, five_dimension_scores, grade
@@ -270,7 +269,7 @@ def _md_table(df: pd.DataFrame, digits: int = 2) -> str:
         cells = []
         for v in row:
             if isinstance(v, float) and pd.notna(v):
-                cells.append(f"{v:,.{digits}f}".replace(",", "，"))
+                cells.append(f"{v:,.{digits}f}")
             else:
                 cells.append("—" if v is None or pd.isna(v) else str(v))
         lines.append("| " + " | ".join(cells) + " |")
@@ -278,7 +277,6 @@ def _md_table(df: pd.DataFrame, digits: int = 2) -> str:
 
 
 def to_markdown(draft: dict, chapters: list = None) -> str:
-    draft = format_strings_cn(draft)
     picked = chapters or CHAPTERS
     out = [f"# {draft['公司概览']['公司']} 投研底稿", "", f"> 报告期：{draft['公司概览']['报告期']}　"
            f"生成日期：{draft['公司概览']['生成日期']}", ""]
@@ -331,7 +329,7 @@ def _docx_table(doc, df: pd.DataFrame):
         cells = table.add_row().cells
         for i, v in enumerate(row):
             if isinstance(v, float) and pd.notna(v):
-                cells[i].text = f"{v:,.2f}".replace(",", "，")
+                cells[i].text = f"{v:,.2f}"
             else:
                 cells[i].text = "—" if v is None or pd.isna(v) else str(v)
             for run in cells[i].paragraphs[0].runs:
@@ -343,7 +341,6 @@ def to_docx(draft: dict, chapters: list = None) -> bytes:
     from docx.oxml.ns import qn
     from docx.shared import Pt
 
-    draft = format_strings_cn(draft)
     picked = chapters or CHAPTERS
     doc = Document()
     normal = doc.styles["Normal"]
@@ -394,7 +391,6 @@ def to_docx(draft: dict, chapters: list = None) -> bytes:
 # ---------------- 导出：PDF ----------------
 
 def to_pdf(draft: dict, chapters: list = None) -> bytes:
-    draft = format_strings_cn(draft)
     try:
         from reportlab.lib import colors
         from reportlab.lib.enums import TA_LEFT
@@ -422,8 +418,7 @@ def to_pdf(draft: dict, chapters: list = None) -> bytes:
         data = [[Paragraph(escape(str(c)), cell) for c in df.columns]]
         for _, row in df.iterrows():
             data.append([
-                Paragraph(escape(f"{v:,.2f}".replace(",", "，")
-                                 if isinstance(v, float) and pd.notna(v)
+                Paragraph(escape(f"{v:,.2f}" if isinstance(v, float) and pd.notna(v)
                                  else ("—" if v is None or pd.isna(v) else str(v))), cell)
                 for v in row
             ])
@@ -496,11 +491,9 @@ def _fmt_cell(v) -> str:
     if isinstance(v, bool):
         return "是" if v else "否"
     if isinstance(v, int):
-        return f"{v:,}".replace(",", "，")
+        return f"{v:,}"
     if isinstance(v, float):
-        if abs(v) >= 1000:
-            return f"{v:,.2f}".replace(",", "，")
-        return f"{v:,.4f}"
+        return f"{v:,.2f}" if abs(v) >= 1000 else f"{v:,.4f}"
     return str(v)
 
 

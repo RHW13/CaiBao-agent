@@ -16,7 +16,6 @@ import pandas as pd
 from . import config
 from .disclosure import dividend_plan, shareholder_return_summary
 from .forecast import dcf as dcf_value
-from .numfmt import format_number_cn, format_strings_cn
 from .ratios import build_data
 from .risk_summary import score_paths, top_dims
 
@@ -91,8 +90,7 @@ def _hint_industry(pages: list) -> str:
 
 
 def _num(v, digits=2):
-    return ("—" if v is None or (isinstance(v, float) and pd.isna(v))
-            else f"{v:,.{digits}f}".replace(",", "，"))
+    return "—" if v is None or (isinstance(v, float) and pd.isna(v)) else f"{v:,.{digits}f}"
 
 
 def _num_txt(v, digits=2):
@@ -100,13 +98,13 @@ def _num_txt(v, digits=2):
     if v is None or (isinstance(v, float) and pd.isna(v)):
         return "数据暂缺"
     try:
-        return f"{float(v):,.{digits}f}".replace(",", "，")
+        return f"{float(v):,.{digits}f}"
     except (TypeError, ValueError):
         return str(v)
 
 
 def _amt(v):
-    return "数据暂缺" if v is None else f"{v / 1e8:,.2f} 亿元".replace(",", "，")
+    return "数据暂缺" if v is None else f"{v / 1e8:,.2f} 亿元"
 
 
 def _pct(v):
@@ -120,7 +118,7 @@ def _ratio_text(v, unit):
     if unit == "%":
         return f"{v:.2f}%"
     if unit == "亿元":
-        return f"{v:,.2f} 亿元".replace(",", "，")
+        return f"{v:,.2f} 亿元"
     if unit == "元/股":
         return f"{v:.4f} 元/股"
     return f"{v:.2f} {unit}".strip()
@@ -137,12 +135,12 @@ def _fmt_value(v, unit: str = "") -> str:
     if unit == "%":
         return f"{x:.2f}%"
     if unit in ("亿元", "元"):
-        return f"{x:,.2f}".replace(",", "，")
+        return f"{x:,.2f}"
     if unit in ("倍", "元/股"):
         return f"{x:.2f}"
     if unit == "天":
         return f"{x:.1f}"
-    return f"{x:,.2f}".replace(",", "，")
+    return f"{x:,.2f}"
 
 
 def _fmt_check_value(v) -> str:
@@ -162,10 +160,10 @@ def _fmt_check_value(v) -> str:
     except ValueError:
         return text
     if abs(x) >= 1e8:
-        return f"{x / 1e8:,.2f} 亿元".replace(",", "，")
+        return f"{x / 1e8:,.2f} 亿元"
     if abs(x) >= 1e4:
-        return f"{x / 1e4:,.2f} 万元".replace(",", "，")
-    return f"{x:,.2f}".replace(",", "，")
+        return f"{x / 1e4:,.2f} 万元"
+    return f"{x:,.2f}"
 
 
 # ---------------- 字段推断与校验 ----------------
@@ -820,7 +818,6 @@ def build_report(draft: dict, pdf_data: dict, inputs: dict = None,
         "source_note": "数据来源：公司定期报告，由智能体自动汇编；不构成投资建议。",
     }
     _repair_report(report, pdf_data)
-    report = format_strings_cn(report)
     report["validation"] = validate_report(report)
     return report
 
@@ -974,9 +971,7 @@ def render_pdf(report: dict) -> bytes:
         weights = []
         for col in df.columns:
             if is_numeric_col(df[col]):
-                sample = [format_number_cn(v) for v in df[col].head(60)
-                          if v is not None and not pd.isna(v)]
-                weights.append(min(max(max((len(t) for t in sample), default=6), 6), 18))
+                weights.append(7)
                 continue
             texts = [str(col)] + [str(v) for v in df[col].head(60)]
             weights.append(min(max(max((len(t) for t in texts), default=4), 4), 26))
@@ -989,12 +984,7 @@ def render_pdf(report: dict) -> bytes:
         for _, row in df.iterrows():
             line = []
             for col, v in zip(df.columns, row):
-                if v is None or pd.isna(v):
-                    txt = ""
-                elif isinstance(v, (int, float)) and not isinstance(v, bool):
-                    txt = format_number_cn(v)
-                else:
-                    txt = str(v)
+                txt = "" if v is None or pd.isna(v) else str(v)
                 style = cell_r if is_numeric_col(df[col]) else cell
                 line.append(Paragraph(escape(txt) or " ", style))
             rows.append(line)

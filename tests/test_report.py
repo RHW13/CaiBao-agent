@@ -145,7 +145,7 @@ def test_pdf_page_count(draft, pdf_data):
     (3.14159, "倍", "3.14"),
     (2.5678, "元/股", "2.57"),
     (45.67, "天", "45.7"),
-    (1234.5678, "元", "1，234.57"),
+    (1234.5678, "元", "1,234.57"),
     (None, "%", "数据暂缺"),
 ])
 def test_fmt_value_precision(value, unit, expect):
