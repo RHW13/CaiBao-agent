@@ -190,7 +190,7 @@ def test_deducted_profit_extracted_and_answered(pdf_data, index):
     result = answer("扣非净利润是多少？", pdf_data, index=index, use_llm=False)
     assert result["route"] == "account"
     assert "扣除非经常性损益的净利润" in result["answer"]
-    assert "34,585,400" in result["answer"]
+    assert "34，585，400" in result["answer"]
 
 
 def test_compound_ratio_answered(pdf_data, index):

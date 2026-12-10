@@ -15,6 +15,7 @@ from . import config
 from .attribution import (_looks_noisy, _sentence_snippet, dupont_attribution,
                           gross_margin_breakdown, mdna_evidence)
 from .evidence import indicator_evidence
+from .numfmt import format_text_cn
 from . import disclosure
 from .notes_scan import build_notes, pages_fingerprint
 from .pdf_index import build_index
@@ -1154,8 +1155,8 @@ def _followup_entity(question: str, history, data: dict):
 # ---------------- 主入口 ----------------
 
 
-def answer(question: str, pdf_data: dict, index=None, use_llm: bool = True,
-           caliber="标准", history=None, peers=None) -> dict:
+def _answer_impl(question: str, pdf_data: dict, index=None, use_llm: bool = True,
+                 caliber="标准", history=None, peers=None) -> dict:
     """问答主入口：数字题确定性计算，文本题检索 + 可选 LLM，无引用则拒答。"""
     question = (question or "").strip()
     if not question:
@@ -1250,3 +1251,19 @@ def answer(question: str, pdf_data: dict, index=None, use_llm: bool = True,
                     "basis": "LLM 生成，已通过引用与数字回查"}
     return {"route": "text", "answer": _extractive(citations), "citations": citations,
             "confidence": round(min(0.70, weight), 2), "basis": "原文摘录"}
+
+
+# ---------------- 公开入口（统一数字显示格式） ----------------
+
+
+def answer(question: str, pdf_data: dict, index=None, use_llm: bool = True,
+           caliber: str = "标准", history=None, peers=None) -> dict:
+    """问答主入口：先执行确定性/检索逻辑，再统一格式化展示数字。"""
+    result = _answer_impl(question, pdf_data, index, use_llm=use_llm,
+                          caliber=caliber, history=history, peers=peers)
+    if isinstance(result, dict):
+        result["answer"] = format_text_cn(result.get("answer") or "")
+        for cite in result.get("citations") or []:
+            if isinstance(cite, dict) and isinstance(cite.get("snippet"), str):
+                cite["snippet"] = format_text_cn(cite["snippet"])
+    return result

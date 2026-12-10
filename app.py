@@ -47,8 +47,12 @@ from core.draft import CHAPTERS, assemble, to_docx, to_markdown, to_pdf, tables_
 from core.report import build_report, render_pdf, infer_industry
 from core.config import get_llm_client
 import ui_theme as ui
+import ui_fmt
 import qa_widget_component as qa_widget
 import identity_widget_component as identity_widget
+
+# 统一展示层数字格式：大额数字使用中文逗号千位分隔
+ui_fmt.install()
 
 st.set_page_config(
     page_title="财报分析智能体",
